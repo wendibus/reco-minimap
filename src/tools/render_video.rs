@@ -284,7 +284,39 @@ pub fn timeline(frames: &[Value], profile: &SportProfile, manual: Option<&(Vec<V
             crate::live_score::final_events(&all)
         };
     }
-    Timeline::from_events(&ev, &readings)
+    Timeline::from_events(&ev, &readings).with_shot(super::scoreboard::shot_course(frames))
+}
+
+/// The minimap alone from a result, `steps` pictures per analysed frame (in between interpolated).
+pub fn minimap(result: &str, outs: &mut [(Renderer, FrameWriter)], steps: u32, mut say: impl FnMut(f64)) -> Result<(), String> {
+    let states: Vec<FrameState> = read_result(result)?.iter().map(state_from_json).collect();
+    let mut prev: Option<&FrameState> = None;
+    for (i, s) in states.iter().enumerate() {
+        for j in 1..steps {
+            // like `run`: between two frames, and after the last one it stands still at the end
+            if let Some(p) = prev {
+                let mid = p.lerp(s, j as f32 / steps as f32);
+                for (r, w) in outs.iter_mut() {
+                    w.write(&r.render(&mid).rgba)?;
+                }
+            }
+        }
+        for (r, w) in outs.iter_mut() {
+            w.write(&r.render(s).rgba)?;
+        }
+        prev = Some(s);
+        if i % 200 == 0 {
+            say(i as f64 / states.len() as f64);
+        }
+    }
+    if let Some(s) = prev {
+        for _ in 1..steps {
+            for (r, w) in outs.iter_mut() {
+                w.write(&r.render(s).rgba)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn render(p: Params, mut step: impl FnMut(f64, &str)) -> Result<Vec<String>, String> {

@@ -512,7 +512,36 @@ pub fn final_events(events: &[ScoreEvent]) -> Vec<ScoreEvent> {
     for e in events {
         last.insert(e.sid, e.clone());
     }
-    last.into_values().filter(|e| !e.retracted).collect()
+    one_chain(last.into_values().filter(|e| !e.retracted).collect())
+}
+
+/// Each team's scores follow one another without gaps or repeats. A later fit of the board can
+/// split a change in two or report it again under a new number; of two events that lead to the
+/// same score the one that starts where the last one ended counts, then the surer one.
+fn one_chain(events: Vec<ScoreEvent>) -> Vec<ScoreEvent> {
+    let mut out: Vec<ScoreEvent> = Vec::new();
+    for team in [Team::Home, Team::Away] {
+        let mut v: Vec<&ScoreEvent> = events.iter().filter(|e| e.team == team).collect();
+        v.sort_by(|a, b| a.t.total_cmp(&b.t).then(a.sid.cmp(&b.sid)));
+        if v.iter().any(|e| e.points <= 0) {
+            out.extend(v.into_iter().cloned()); // corrections on the board: leave them alone
+            continue;
+        }
+        v.sort_by_key(|e| e.to);
+        let mut i = 0;
+        let mut at: Option<u32> = None;
+        while i < v.len() {
+            let j = v[i..].iter().position(|e| e.to != v[i].to).map(|k| i + k).unwrap_or(v.len());
+            let fits = |e: &ScoreEvent| at.is_none_or(|a| e.from == a);
+            if let Some(b) = v[i..j].iter().max_by(|a, b| fits(a).cmp(&fits(b)).then(a.confidence.total_cmp(&b.confidence))) {
+                at = Some(b.to);
+                out.push((*b).clone());
+            }
+            i = j;
+        }
+    }
+    out.sort_by(|a, b| a.t.total_cmp(&b.t).then(a.sid.cmp(&b.sid)));
+    out
 }
 
 /// Replays a result as if live: its frames and the raw board readings in time order through a
@@ -624,6 +653,16 @@ mod tests {
         assert_eq!(ev.len(), 1, "{ev:?}");
         assert_eq!((ev[0].from, ev[0].to, ev[0].kind), (10, 12, ScoreKind::FieldGoal));
         assert!((ev[0].t - 6.0).abs() < 1.01, "{}", ev[0].t);
+    }
+
+    #[test]
+    fn a_score_reported_twice_counts_once() {
+        let ev = |sid: u32, t: f64, from: u32, to: u32| ScoreEvent { sid, from, to, points: to as i32 - from as i32, ..scorer().attribute(Team::Home, from, to, t) };
+        // 10 -> 12 twice (a later fit), and 12 -> 15 also as the gap-less 12 -> 15 and a loose 13 -> 15
+        let all = [ev(1, 10.0, 10, 12), ev(2, 10.5, 10, 12), ev(3, 30.0, 13, 15), ev(4, 30.0, 12, 15)];
+        let f = final_events(&all);
+        assert_eq!(f.iter().map(|e| (e.from, e.to)).collect::<Vec<_>>(), [(10, 12), (12, 15)]);
+        assert_eq!(f.iter().map(|e| e.points).sum::<i32>(), 5);
     }
 
     #[test]

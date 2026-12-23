@@ -131,6 +131,8 @@ const I18N = {
   "run.every": "Erkennung bei jedem N-ten Bild",
   "run.out_evidence": "Erkennungsdaten für Neuauswertung (.dets.jsonl)",
   "run.out_evidence_hint": "Speichert Erkennungen und Nummern-Lesungen. Mit `reco-minimap replay` lässt sich das Spiel dann mit anderen Farben, Schwellen oder Kader in Sekunden neu auswerten – ohne Modell. Dazu eine Zeitmessung (.metrics.json).",
+  "run.players": "Spieler über das ganze Spiel zuordnen (nach dem Lauf, dauert zusätzlich)",
+  "run.players_hint": "Verbindet drei Dinge: wer laut Aufstellung auf dem Feld steht, Nummer und Aussehen (Haare, Ärmel, Schuhe – gelernt nur aus diesem Spiel, ohne Gesichtserkennung) und wohin jemand zwischen zwei Bildern gelaufen sein kann. Braucht „Trikotnummern lesen“, beide Kader und die Ergebnisdatei; am besten mit Anzeigetafel. Prüft sich selbst und ändert nichts, wenn es zu unsicher ist.",
   "run.adaptive": "Adaptive Kacheln (schneller: nur um die Spieler, jede Sekunde ein voller Durchlauf)",
   "run.distant": "Genauer für weit entfernte Spieler (langsamer)",
   "run.speed_hint": "Standard: Kacheln passend zur Eingabegröße des Modells. „Genauer“ nimmt kleinere Kacheln – entfernte Spieler werden größer gesehen, die Analyse dauert dafür länger.",
@@ -556,7 +558,13 @@ const I18N = {
   "sbp.scanning": "Suche … (dauert ein paar Sekunden)",
   "sbp.missing": "Es fehlt noch ein Rahmen für: {f}",
   "sbp.saved_ok": "Gespeichert. Mit „Fertig“ schließen.",
-  "sbp.closed": "Beendet – das Fenster kann geschlossen werden."
+  "sbp.closed": "Beendet – das Fenster kann geschlossen werden.",
+  "sbp.shot": "Wurfuhr (24 Sekunden)",
+  "sbp.shot_hint": "Optional. Zeigt eine zweite Anzeige die Wurfuhr, hineinzoomen und die vier Ecken der beiden Ziffern anklicken – eng um die Ziffern, nicht um das Gehäuse.",
+  "sbp.shot_set": "Wurfuhr markieren",
+  "sbp.shot_again": "Neu markieren",
+  "sbp.shot_del": "Entfernen",
+  "sbp.shot_banner": "Wurfuhr: noch {n} Ecke(n) der beiden Ziffern anklicken (Esc bricht ab)."
  },
  "en": {
   "lang.name": "English",
@@ -689,6 +697,8 @@ const I18N = {
   "run.every": "Detect on every Nth frame",
   "run.out_evidence": "Detection data for re-evaluation (.dets.jsonl)",
   "run.out_evidence_hint": "Stores detections and number readings. `reco-minimap replay` can then re-evaluate the game with other colours, thresholds or squads in seconds – without the model. Plus a timing report (.metrics.json).",
+  "run.players": "Tell the players apart over the whole game (after the run, takes extra time)",
+  "run.players_hint": "Combines three things: who is on the court according to the line-up, number and looks (hair, sleeves, shoes – learnt from this game only, no face recognition), and where somebody can have got to between two pictures. Needs “read jersey numbers”, both squads and the result file; best with the scoreboard. Checks itself and changes nothing if it is too uncertain.",
   "run.adaptive": "Adaptive tiles (faster: only around the players, a full sweep every second)",
   "run.distant": "More accurate for distant players (slower)",
   "run.speed_hint": "Default: tiles sized to the model's input. \"More accurate\" uses smaller tiles – distant players appear larger to the model, the analysis takes longer.",
@@ -1114,7 +1124,13 @@ const I18N = {
   "sbp.scanning": "Searching … (takes a few seconds)",
   "sbp.missing": "A frame is still missing for: {f}",
   "sbp.saved_ok": "Saved. Close with “Done”.",
-  "sbp.closed": "Finished – you can close this window."
+  "sbp.closed": "Finished – you can close this window.",
+  "sbp.shot": "Shot clock (24 seconds)",
+  "sbp.shot_hint": "Optional. If another display shows the shot clock, zoom in and click the four corners of its two digits – close around the digits, not the housing.",
+  "sbp.shot_set": "Mark the shot clock",
+  "sbp.shot_again": "Mark again",
+  "sbp.shot_del": "Remove",
+  "sbp.shot_banner": "Shot clock: click {n} more corner(s) of the two digits (Esc cancels)."
  },
  "fr": {
   "lang.name": "Français",
@@ -1247,6 +1263,8 @@ const I18N = {
   "run.every": "Détecter toutes les N images",
   "run.out_evidence": "Données de détection pour réévaluation (.dets.jsonl)",
   "run.out_evidence_hint": "Enregistre les détections et les lectures de numéros. `reco-minimap replay` peut ensuite réévaluer le match avec d'autres couleurs, seuils ou effectifs en quelques secondes – sans modèle. Plus un relevé des temps (.metrics.json).",
+  "run.players": "Identifier les joueurs sur tout le match (après l'analyse, prend du temps en plus)",
+  "run.players_hint": "Combine trois choses : qui est sur le terrain selon la composition, le numéro et l'apparence (cheveux, manches, chaussures – appris de ce match seulement, sans reconnaissance faciale) et où quelqu'un a pu aller entre deux images. Nécessite la lecture des numéros, les deux effectifs et le fichier de résultat ; de préférence avec le tableau d'affichage. Se contrôle lui-même et ne change rien si c'est trop incertain.",
   "run.adaptive": "Tuiles adaptatives (plus rapide : seulement autour des joueurs, un balayage complet chaque seconde)",
   "run.distant": "Plus précis pour les joueurs éloignés (plus lent)",
   "run.speed_hint": "Par défaut : tuiles adaptées à la taille d'entrée du modèle. « Plus précis » utilise des tuiles plus petites – les joueurs éloignés apparaissent plus grands au modèle, l'analyse dure plus longtemps.",
@@ -1672,7 +1690,13 @@ const I18N = {
   "sbp.scanning": "Recherche … (quelques secondes)",
   "sbp.missing": "Il manque encore un cadre pour : {f}",
   "sbp.saved_ok": "Enregistré. Fermez avec « Terminé ».",
-  "sbp.closed": "Terminé – vous pouvez fermer cette fenêtre."
+  "sbp.closed": "Terminé – vous pouvez fermer cette fenêtre.",
+  "sbp.shot": "Chronomètre de tir (24 secondes)",
+  "sbp.shot_hint": "Facultatif. Si un autre afficheur montre le chronomètre de tir, zoomez et cliquez sur les quatre coins de ses deux chiffres – au plus près des chiffres, pas du boîtier.",
+  "sbp.shot_set": "Marquer le chronomètre",
+  "sbp.shot_again": "Marquer à nouveau",
+  "sbp.shot_del": "Retirer",
+  "sbp.shot_banner": "Chronomètre de tir : encore {n} coin(s) des deux chiffres (Échap annule)."
  },
  "es": {
   "lang.name": "Español",
@@ -1805,6 +1829,8 @@ const I18N = {
   "run.every": "Detectar cada N fotogramas",
   "run.out_evidence": "Datos de detección para reevaluar (.dets.jsonl)",
   "run.out_evidence_hint": "Guarda las detecciones y las lecturas de dorsales. Con `reco-minimap replay` se puede reevaluar el partido con otros colores, umbrales o plantillas en segundos, sin modelo. Además, un informe de tiempos (.metrics.json).",
+  "run.players": "Identificar a los jugadores en todo el partido (tras el análisis, tarda más)",
+  "run.players_hint": "Combina tres cosas: quién está en la pista según la alineación, el dorsal y el aspecto (pelo, mangas, zapatillas; aprendido solo de este partido, sin reconocimiento facial) y adónde puede haber llegado alguien entre dos imágenes. Necesita la lectura de dorsales, ambas plantillas y el archivo de resultado; mejor con el marcador. Se comprueba a sí mismo y no cambia nada si es demasiado inseguro.",
   "run.adaptive": "Teselas adaptativas (más rápido: solo alrededor de los jugadores, un barrido completo cada segundo)",
   "run.distant": "Más preciso para jugadores lejanos (más lento)",
   "run.speed_hint": "Por defecto: teselas del tamaño de entrada del modelo. «Más preciso» usa teselas más pequeñas: los jugadores lejanos se ven más grandes para el modelo y el análisis tarda más.",
@@ -2230,7 +2256,13 @@ const I18N = {
   "sbp.scanning": "Buscando … (tarda unos segundos)",
   "sbp.missing": "Aún falta un marco para: {f}",
   "sbp.saved_ok": "Guardado. Cierra con «Listo».",
-  "sbp.closed": "Terminado: puedes cerrar esta ventana."
+  "sbp.closed": "Terminado: puedes cerrar esta ventana.",
+  "sbp.shot": "Reloj de posesión (24 segundos)",
+  "sbp.shot_hint": "Opcional. Si otra pantalla muestra el reloj de posesión, acerca la imagen y haz clic en las cuatro esquinas de sus dos cifras: ajustado a las cifras, no a la carcasa.",
+  "sbp.shot_set": "Marcar el reloj",
+  "sbp.shot_again": "Marcar de nuevo",
+  "sbp.shot_del": "Quitar",
+  "sbp.shot_banner": "Reloj de posesión: faltan {n} esquina(s) de las dos cifras (Esc cancela)."
  }
 };
 

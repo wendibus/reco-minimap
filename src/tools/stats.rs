@@ -600,6 +600,12 @@ pub fn report_full(profile: &SportProfile, frames: &[Value], given: Option<Direc
         .map(|a| json!({"t": r2(a.t), "team": a.team, "x": r2(a.pos.x as f64), "y": r2(a.pos.y as f64), "kind": a.kind, "zone": a.zone, "goal": a.goal, "distance": r2(a.distance as f64), "confidence": r2(a.confidence as f64)}))
         .collect();
     let board_quality = { let r = super::scoreboard::readings_in(frames); if r.is_empty() { Value::Null } else { super::scoreboard::quality(&r) } };
+    let score = super::stats_players::score(profile, frames, &att, dir);
+    let possessions = {
+        let raw = super::scoreboard::readings_in(frames);
+        let made: Vec<(f64, Team)> = if raw.is_empty() || profile.goals.len() != 2 { Vec::new() } else { crate::live_score::scores_of(frames, &raw, [profile.goals[0], profile.goals[1]]).iter().filter(|e| e.points >= 2).map(|e| (e.t, e.team)).collect() };
+        super::possessions::possessions(profile, frames, &made, [score["home"].as_i64().unwrap_or(0), score["away"].as_i64().unwrap_or(0)])
+    };
     json!({
         "reco_minimap_stats": 1,
         "sport": sport,
@@ -618,10 +624,14 @@ pub fn report_full(profile: &SportProfile, frames: &[Value], given: Option<Direc
         "shape": shape(profile, frames),
         "direction": direction,
         "players": super::stats_players::players(frames),
-        "score": super::stats_players::score(profile, frames, &att, dir),
+        "score": score,
+        // attacks per team from the shot clock (null: not read)
+        "possessions": possessions,
         "box_score": super::stats_players::box_score(profile, frames, &att, fixes),
         // how well the hall scoreboard was read (null: the file has no readings)
         "board_quality": board_quality,
+        // time-outs and run-down clocks (null: no shot clock set up)
+        "shot_clock": super::scoreboard::shot_summary(frames),
         "moments": moments,
     })
 }

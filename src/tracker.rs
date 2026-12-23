@@ -61,6 +61,14 @@ pub struct TrackerCfg {
     /// A weak detector then still follows players through a crowd without its false positives
     /// becoming players. 0 = every detection counts fully.
     pub spawn_conf: f32,
+    /// How far (m) from its expected place a track may be matched: `gate_base` plus the way a player
+    /// can run while unseen (`gate_speed` x `vmax` x seconds, up to 2 s), at most `gate_max`.
+    pub gate_base: f32,
+    pub gate_speed: f32,
+    pub gate_max: f32,
+    /// Evidence the old and the new number need before their change is called a substitution
+    /// (more than for showing a number: a false one is worse than a late one).
+    pub sub_min_score: f32,
 }
 
 impl Default for TrackerCfg {
@@ -82,11 +90,15 @@ impl Default for TrackerCfg {
             disp_tau: 0.08,
             reacq_tau: 0.5,
             reacq_secs: 1.0,
-            cross_team_gate: 0.8,
+            cross_team_gate: 0.4,
             cross_team_penalty: 1.0,
             team_vote: 0.06,
             team_flip: 0.3,
             spawn_conf: 0.0,
+            gate_base: 2.0,
+            gate_speed: 0.7,
+            gate_max: 14.0,
+            sub_min_score: 3.0,
         }
     }
 }
@@ -165,6 +177,8 @@ pub struct Track {
     pub confirmed: Option<u8>,
     /// The confirmed number at the moment the slot was last re-taken.
     pub number_before: Option<u8>,
+    /// Strongest evidence the confirmed number has had in this segment.
+    pub confirmed_score: f32,
     pub retaken_at: Option<f64>,
     /// Running colour evidence for the team: +1 home .. -1 away.
     team_score: f32,
@@ -318,7 +332,7 @@ impl Tracker {
     }
 
     fn gate(&self, unseen: f32) -> f32 {
-        (2.0 + self.cfg.vmax * 0.7 * unseen.min(2.0)).min(14.0)
+        (self.cfg.gate_base + self.cfg.vmax * self.cfg.gate_speed * unseen.min(2.0)).min(self.cfg.gate_max)
     }
 
     fn apply(&mut self, ti: usize, o: &Obs, t: f64) {
@@ -330,7 +344,9 @@ impl Tracker {
             // a slot that was lost for a while is picked up again: same player, or a substitute?
             let tr = &mut self.tracks[ti];
             let ev = TrackerEvent::Retaken { id: tr.id, team: tr.team, last_pos: Vec2::new(tr.kx.p, tr.ky.p), new_pos: o.pos, unseen };
-            tr.number_before = tr.confirmed;
+            // a number that was only just confirmed is no basis for calling a substitution
+            tr.number_before = tr.confirmed.filter(|_| tr.confirmed_score >= self.cfg.sub_min_score);
+            tr.confirmed_score = 0.0;
             tr.retaken_at = Some(t);
             tr.segment += 1;
             // A reused slot is not evidence that the same person returned.
@@ -392,6 +408,7 @@ impl Tracker {
             jersey: JerseyVotes::default(),
             confirmed: None,
             number_before: None,
+            confirmed_score: 0.0,
             retaken_at: None,
             keeper_score: if o.keeper { 0.6 } else { -0.6 },
             team_score: match (o.referee, o.team) {

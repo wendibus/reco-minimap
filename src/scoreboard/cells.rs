@@ -203,6 +203,19 @@ fn field_lines(cfg: &Config, f: &FieldCfg, sx: f64, sy: f64, ox: f64, oy: f64) -
         .collect()
 }
 
+/// Segment centre lines of the clock digits in pixels of `region`.
+pub(super) fn clock_lines(cfg: &Config, full_w: usize, full_h: usize, region: [usize; 4]) -> Vec<[[f64; 4]; 7]> {
+    field_lines(cfg, &cfg.clock, full_w as f64 / cfg.frame[0] as f64, full_h as f64 / cfg.frame[1] as f64, region[0] as f64, region[1] as f64)
+}
+
+/// Rectangle of a digit block in pixels of `region` (upright bounding box), `[x0, y0, x1, y1]`.
+pub(super) fn block(cfg: &Config, f: &FieldCfg, full_w: usize, full_h: usize, region: [usize; 4]) -> [f64; 4] {
+    let l = field_lines(cfg, f, full_w as f64 / cfg.frame[0] as f64, full_h as f64 / cfg.frame[1] as f64, region[0] as f64, region[1] as f64);
+    let pts = || l.iter().flatten().flat_map(|q| [(q[0], q[1]), (q[2], q[3])]);
+    let m = |i: fn((f64, f64)) -> f64, lo: bool| pts().map(i).fold(if lo { f64::MAX } else { f64::MIN }, |a, b| if lo { a.min(b) } else { a.max(b) });
+    [m(|p| p.0, true), m(|p| p.1, true), m(|p| p.0, false), m(|p| p.1, false)]
+}
+
 impl CellReader {
     /// Reader for frames that contain `region` (`[x, y, w, h]`) of a `full_w` × `full_h` video.
     pub fn new(cfg: &Config, full_w: usize, full_h: usize, region: [usize; 4], fps: f64) -> Self {
@@ -545,6 +558,7 @@ mod tests {
             period: None,
             home: HomeSide::Right,
             time: None,
+            shot_clock: None,
         }
     }
 

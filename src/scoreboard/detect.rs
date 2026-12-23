@@ -367,6 +367,7 @@ mod tests {
             period: Some(FieldCfg { rect: [300.0, 120.0, 20.0, 30.0], digits: 1, gap_ratio: 0.25, slant: 0.0, colon: 0.0 }),
             home: HomeSide::Left,
             time: None,
+            shot_clock: None,
         }
     }
 

@@ -50,6 +50,8 @@ input[type=number]{width:100%;box-sizing:border-box;background:var(--control);co
    <div class="row"><button id="manual"></button></div>
    <div class="row" style="margin-top:8px"><span id="t_time"></span><input id="time" type="number" step="1" min="0" style="width:80px"><button id="rescan"></button></div>
    <div id="momentbox" hidden style="margin-top:6px"><span id="t_moments" style="font-size:12px;color:var(--label-2)"></span><div id="moments" class="row" style="flex-wrap:wrap;gap:6px;margin-top:4px"></div></div>
+   <p id="t_shot" style="margin-top:10px;font-weight:600;color:var(--label)"></p><p id="t_shot_hint" style="margin-top:2px"></p>
+   <div class="row" style="margin-top:6px"><button id="shot"></button><button id="shotdel"></button></div>
    <div class="row" style="margin-top:10px"><button id="next" class="primary" disabled></button></div>
   </div>
   <div id="p2" hidden>
@@ -83,7 +85,7 @@ const cv = $('cv'), ctx = cv.getContext('2d');
 const view = { s: 1, ox: 0, oy: 0 };
 const frameImg = new Image(), boardImg = new Image();
 let step = 1, active = 'left_score', G = {}, overlay = true, tsn = 0;
-const S = { cands: [], sel: -1, corners: null, size: null, valid: false, manual: null, fieldsFor: null };
+const S = { cands: [], sel: -1, corners: null, size: null, valid: false, manual: null, fieldsFor: null, shot: null, shotManual: null };
 
 const status = (m, c) => { const s = $('status'); s.textContent = m || ''; s.className = c || ''; };
 const loadImg = (img, src) => new Promise((res) => { img.onload = res; img.onerror = res; img.src = src; });
@@ -100,8 +102,11 @@ function texts() {
   $('next').textContent = T('sbp.next'); $('propose').textContent = T('sbp.propose'); $('back').textContent = T('sbp.back');
   $('save').textContent = T('sbp.save'); $('quit').textContent = T('sbp.quit'); $('t_preview').textContent = T('sbp.preview');
   $('t_home').textContent = T('sbp.home'); $('t_home_l').textContent = T('sbp.home_left'); $('t_home_r').textContent = T('sbp.home_right'); $('t_home_hint').textContent = T('sbp.home_hint');
+  $('t_shot').textContent = T('sbp.shot'); $('t_shot_hint').textContent = T('sbp.shot_hint'); $('shotdel').textContent = T('sbp.shot_del'); shotButtons();
   $('t_priv').textContent = T('calp.privacy');
 }
+
+function shotButtons() { $('shot').textContent = T(S.shot ? 'sbp.shot_again' : 'sbp.shot_set'); $('shotdel').hidden = !S.shot; }
 
 function orderQuad(p) {
   const cx = p.reduce((a, q) => a + q[0], 0) / 4, cy = p.reduce((a, q) => a + q[1], 0) / 4;
@@ -186,6 +191,8 @@ function handle(p, color, label) {
   ctx.beginPath(); ctx.arc(x, y, 7, 0, 7); ctx.fillStyle = color; ctx.fill(); ctx.strokeStyle = '#000'; ctx.lineWidth = 1.5; ctx.stroke();
   ctx.fillStyle = '#000'; ctx.font = 'bold 9px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(label, x, y + 0.5);
 }
+// small: the shot clock is often only 20 pixels high
+function dot(p, color) { const [x, y] = toScr(p[0], p[1]); ctx.beginPath(); ctx.arc(x, y, 4, 0, 7); ctx.fillStyle = color; ctx.fill(); ctx.strokeStyle = '#000'; ctx.lineWidth = 1; ctx.stroke(); }
 function draw() {
   const r = cv.getBoundingClientRect(); ctx.clearRect(0, 0, r.width, r.height);
   if (!INFO) return;
@@ -197,7 +204,10 @@ function draw() {
     S.cands.forEach((cd, i) => { if (i !== S.sel) poly(cd.corners, COLORS[i % 4], 1.5, [6, 4]); });
     if (S.corners) { poly(S.corners, '#ffd54f', 2.5); S.corners.forEach((p, i) => handle(p, '#ffd54f', String(i + 1))); }
     if (S.manual) S.manual.forEach((p, i) => handle(p, '#ff7043', String(i + 1)));
-    if (S.manual) { b.hidden = false; b.textContent = T('sbp.manual_banner', { n: 4 - S.manual.length }); }
+    if (S.shot) { poly(S.shot, '#ff5fa2', 2); S.shot.forEach((p) => dot(p, '#ff5fa2')); }
+    if (S.shotManual) S.shotManual.forEach((p) => dot(p, '#ff5fa2'));
+    if (S.shotManual) { b.hidden = false; b.textContent = T('sbp.shot_banner', { n: 4 - S.shotManual.length }); }
+    else if (S.manual) { b.hidden = false; b.textContent = T('sbp.manual_banner', { n: 4 - S.manual.length }); }
     else if (!S.corners) { b.hidden = false; b.textContent = S.cands.length ? T('sbp.pick') : T('sbp.none'); }
     else b.hidden = true;
   } else {
@@ -303,7 +313,9 @@ $('overlay').onchange = async (e) => {
   }
   draw();
 };
-$('manual').onclick = () => { S.manual = []; S.sel = -1; S.corners = null; S.valid = false; $('next').disabled = true; renderCands(); draw(); };
+$('shot').onclick = () => { S.shotManual = []; S.shot = null; S.manual = null; shotButtons(); draw(); };
+$('shotdel').onclick = () => { S.shot = null; S.shotManual = null; shotButtons(); draw(); };
+$('manual').onclick = () => { S.shotManual = null; S.manual = []; S.sel = -1; S.corners = null; S.valid = false; $('next').disabled = true; renderCands(); draw(); };
 // keep: another moment of the same board (the saved corners and fields stay)
 async function scanAt(time, keep) {
   status(T('sbp.scanning'));
@@ -329,7 +341,7 @@ $('save').onclick = async () => {
   for (const k of ['left_score', 'right_score', 'clock']) if (!fields[k]) return status(T('sbp.missing', { f: fieldLabel(k) }), 'err');
   const home = document.querySelector('input[name=home]:checked').value;
   try {
-    const j = await post('api/save', { corners: S.corners, fields, home }); if (!j.ok) throw new Error(j.error);
+    const j = await post('api/save', { corners: S.corners, fields, home, shot_clock: S.shot }); if (!j.ok) throw new Error(j.error);
     status(T('sbp.saved_ok'), 'ok');
   } catch (e) { status(e.message, 'err'); }
 };
@@ -345,6 +357,15 @@ cv.addEventListener('mousedown', (e) => {
   if (e.button !== 0 || !INFO) return;
   const p = imgPos(e);
   if (step === 1) {
+    if (S.shotManual) {
+      S.shotManual.push(p);
+      if (S.shotManual.length === 4) { S.shot = orderQuad(S.shotManual); S.shotManual = null; shotButtons(); }
+      draw(); return;
+    }
+    if (S.shot) {
+      const r = rectOf(), i = S.shot.findIndex((c) => { const [x, y] = toScr(c[0], c[1]); return Math.hypot(x - (e.clientX - r.left), y - (e.clientY - r.top)) <= 7; });
+      if (i >= 0) { drag = { shot: i }; return; }
+    }
     if (S.manual) {
       S.manual.push(p);
       if (S.manual.length === 4) { S.corners = orderQuad(S.manual); S.manual = null; S.sel = -1; renderCands(); updateBoard(); }
@@ -369,6 +390,7 @@ window.addEventListener('mousemove', (e) => {
   if (!drag) return;
   if (drag.pan) { view.ox = drag.ox + e.clientX - drag.x; view.oy = drag.oy + e.clientY - drag.y; clampView(); draw(); return; }
   const p = imgPos(e);
+  if (drag.shot !== undefined) { S.shot[drag.shot] = [Math.max(0, Math.min(INFO.w - 1, p[0])), Math.max(0, Math.min(INFO.h - 1, p[1]))]; draw(); return; }
   if (drag.corner !== undefined) {
     S.corners[drag.corner] = [Math.max(0, Math.min(INFO.w - 1, p[0])), Math.max(0, Math.min(INFO.h - 1, p[1]))];
     S.sel = -1; draw(); boardSoon(); return;
@@ -386,6 +408,7 @@ cv.addEventListener('wheel', (e) => {
 }, { passive: false });
 window.addEventListener('keydown', (e) => {
   if (e.code === 'Space' && e.target === document.body) { spaceDown = true; e.preventDefault(); }
+  if (e.key === 'Escape' && S.shotManual) { S.shotManual = null; draw(); }
   if (e.key === 'Escape' && S.manual) { S.manual = null; draw(); }
   if (e.key === 'f' && e.target === document.body) { fit(); draw(); }
   if (step !== 2) return;
@@ -404,6 +427,7 @@ window.addEventListener('resize', () => { fit(); resize(); });
 (async () => {
   INFO = await (await fetch('api/info')).json();
   if (INFO.lang) setLang(INFO.lang);
+  S.shot = INFO.shot_clock || null;
   texts(); buildFields();
   if (INFO.fields) for (const k in INFO.fields) if (F[k]) Object.assign(F[k], INFO.fields[k]);
   const hr = document.querySelector(`input[name=home][value=${INFO.home === 'right' ? 'right' : 'left'}]`); if (hr) hr.checked = true;

@@ -66,7 +66,7 @@ export function OverlayCard() {
       <div className="segmented mm-wrap" role="radiogroup">{PRESETS.map((p) => <button key={p} type="button" role="radio" aria-checked={sb.preset === p} className={sb.preset === p ? 'active' : ''} data-hint={to.presetHints[p]} onClick={() => pick(p)}>{to.presets[p]}</button>)}</div>
       <p className="mm-hint">{to.presetHints[sb.preset] ?? ''} {to.sbHint}</p>
       <div className="mm-grid3"><Sel k="overlay.scoreboard.anchor" label={to.anchor} options={anchors} /><Range k="overlay.scoreboard.scale" label={to.size} min={0.5} max={2} step={0.05} /><Range k="overlay.scoreboard.opacity" label={to.opacity} min={0} max={1} step={0.05} /></div>
-      <Check k="overlay.scoreboard.clock" label={to.clock} /><Check k="overlay.scoreboard.period" label={to.period} />
+      <Check k="overlay.scoreboard.clock" label={to.clock} />{(project.sport ?? 'basketball') === 'basketball' && <Check k="overlay.scoreboard.shot_clock" label={to.shotClock} />}<Check k="overlay.scoreboard.period" label={to.period} />
       <div className="mm-grid3"><Text k="overlay.scoreboard.home" label={to.home} placeholder={to.auto} /><Text k="overlay.scoreboard.away" label={to.away} placeholder={to.auto} /><span /></div>
       <div className="mm-grid3">
         <AutoColor k="overlay.scoreboard.home_color" label={to.homeColor} fallback={project.colors?.draw_home} />

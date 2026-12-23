@@ -71,6 +71,7 @@ struct Scan {
     baskets: Vec<Offer>,
     attempts: Vec<Offer>,
     readings: Vec<crate::scoreboard::Reading>,
+    shot: Option<crate::scoreboard::shot::ShotCourse>,
     t0: f64,
     t1: f64,
 }
@@ -84,6 +85,7 @@ fn scan(path: &str, goals: &[Vec2]) -> Result<Scan, String> {
     let (mut raw_scores, mut cand_of): (Vec<crate::live_score::ScoreEvent>, BTreeMap<u32, Vec<u64>>) = (Vec::new(), BTreeMap::new());
     let (mut attempts, mut readings) = (Vec::new(), Vec::new());
     let (mut t0, mut t1) = (f64::MAX, 0.0f64);
+    let mut shot: Vec<Value> = Vec::new();
     for f in lines(path)? {
         let t = f["t"].as_f64().unwrap_or(0.0);
         t0 = t0.min(t);
@@ -104,6 +106,7 @@ fn scan(path: &str, goals: &[Vec2]) -> Result<Scan, String> {
                         raw_scores.push(se);
                     }
                 }
+                Some("shot_clock") => shot.push(e.clone()),
                 Some("scoreboard") => readings.extend(super::scoreboard::parse_reading(e)),
                 Some("scene") if matches!(e["kind"].as_str(), Some("shot2" | "shot3")) && matches!(e["team"].as_str(), Some("home" | "away")) => {
                     let team = e["team"].as_str().unwrap_or("home");
@@ -124,7 +127,8 @@ fn scan(path: &str, goals: &[Vec2]) -> Result<Scan, String> {
     if t1 <= t0 {
         return Err(trs!("zu wenige Bilder in der Datei", "too few frames in the file", "trop peu d'images dans le fichier", "muy pocas imágenes en el archivo").into());
     }
-    Ok(Scan { baskets, attempts, readings, t0, t1 })
+    let shot = super::scoreboard::shot_course([&json!({"t": t1, "events": shot})]).map(|c| c.bridged());
+    Ok(Scan { baskets, attempts, readings, shot, t0, t1 })
 }
 
 /// Board when the scoreboard was read well enough and showed baskets, else attempts.
@@ -299,6 +303,12 @@ pub fn run(hub: Arc<Hub>, p: Params, mut step: impl FnMut(f64, &str)) -> Result<
         }
         if let Some(mut f) = newest {
             f["score"] = score_at(mode, t, &decisions, &board_scores, &sc.readings);
+            // null: the display is dark; without the key the game has none
+            if let Some(c) = &sc.shot {
+                let s = c.shown()(t);
+                f["score"]["shot_clock"] = json!(s.map(|s| s.0));
+                f["score"]["time_out"] = json!(s.is_some_and(|s| s.1));
+            }
             f["age_ms"] = json!(0);
             hub.publish(f.to_string());
         }

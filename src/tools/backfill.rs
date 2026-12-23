@@ -166,27 +166,153 @@ fn key(p: &Value, team: &str) -> (u64, u64, String) {
     (p["id"].as_u64().unwrap_or(0), p["segment"].as_u64().unwrap_or(0), team.to_string())
 }
 
+/// Decide who is who over the whole result ([`crate::resolve`]) and write the numbers into the
+/// frames, replacing what the live vote said: a number nothing speaks for is removed. Entries set
+/// by hand stay. Returns (entries with a number, entries of players not lost).
+pub fn resolve_frames(frames: &mut [Value], readings: &[crate::resolve::Reading], squads: &[(crate::team::Team, u8)], cfg: &crate::resolve::Cfg) -> (usize, usize) {
+    use crate::{resolve::Dot, team::Team};
+    let team = |s: Option<&str>| match s {
+        Some("home") => Team::Home,
+        Some("away") => Team::Away,
+        _ => Team::Unknown,
+    };
+    let mut dots: Vec<(f64, Vec<Dot>)> = Vec::with_capacity(frames.len());
+    let mut at: Vec<Vec<usize>> = Vec::with_capacity(frames.len());
+    for fr in frames.iter() {
+        let (mut d, mut a) = (Vec::new(), Vec::new());
+        for (i, p) in fr["players"].as_array().into_iter().flatten().enumerate().filter(|(_, p)| p["state"] != "lost") {
+            d.push(Dot { id: p["id"].as_u64().unwrap_or(0) as u32, segment: p["segment"].as_u64().unwrap_or(0) as u32, team: team(p["team"].as_str()), x: p["x"].as_f64().unwrap_or(0.0) as f32, y: p["y"].as_f64().unwrap_or(0.0) as f32, visible: p["state"] == "visible" });
+            a.push(i);
+        }
+        dots.push((fr["t"].as_f64().unwrap_or(0.0), d));
+        at.push(a);
+    }
+    let res = crate::resolve::resolve(&dots, readings, squads, cfg);
+    let (mut named, mut all) = (0, 0);
+    for ((fr, idx), who) in frames.iter_mut().zip(&at).zip(&res) {
+        let Some(players) = fr["players"].as_array_mut() else { continue };
+        for (&i, w) in idx.iter().zip(who) {
+            all += 1;
+            let p = &mut players[i];
+            if p["identity"]["status"] == "manual" {
+                named += 1;
+                continue;
+            }
+            match w {
+                // a number of the other squad than the dot's team: the colour or the reading is wrong, show neither
+                Some((tm, n)) if *tm == team(p["team"].as_str()) => {
+                    p["identity"] = json!({"status": "candidate", "player": {"team": p["team"], "number": n}, "source": "game"});
+                    p["jersey"] = json!(n);
+                    named += 1;
+                }
+                _ => {
+                    p["identity"] = json!({"status": "unknown", "player": null, "source": null});
+                    p["jersey"] = Value::Null;
+                }
+            }
+        }
+    }
+    // the clear readings stay in the result: they are the best evidence for the line-ups
+    for r in readings {
+        let Some((tm, n)) = r.sure else { continue };
+        let i = frames.partition_point(|f| f["t"].as_f64().unwrap_or(0.0) < r.t - 1e-6);
+        let Some(p) = frames.get_mut(i).and_then(|f| f["players"].as_array_mut()).and_then(|v| v.iter_mut().find(|p| p["id"].as_u64() == Some(r.id as u64))) else { continue };
+        // one digit may be half of the other team's number: there the shirt has to agree
+        if n > 9 || team(p["team"].as_str()) == tm {
+            p["read"] = json!({"team": if tm == Team::Home { "home" } else { "away" }, "number": n});
+        }
+    }
+    split_segments(frames);
+    drop_contradicted_subs(frames);
+    (named, all)
+}
+
+/// A dot that carries another number from some moment on is another player: from there it is a new
+/// tracking section, so that whatever counts per section (shooters, time, checks by hand) does not
+/// mix two people.
+fn split_segments(frames: &mut [Value]) {
+    let mut now: HashMap<u64, (u64, Option<(String, u64)>, u64)> = HashMap::new();
+    for fr in frames.iter_mut() {
+        for p in fr["players"].as_array_mut().into_iter().flatten() {
+            let (Some(id), Some(seg)) = (p["id"].as_u64(), p["segment"].as_u64()) else { continue };
+            let who = p["jersey"].as_u64().map(|n| (p["team"].as_str().unwrap_or("").to_string(), n));
+            let e = now.entry(id).or_insert((seg, who.clone(), 0));
+            if e.0 != seg || e.1 != who {
+                *e = (seg, who, e.2 + 1);
+            }
+            p["segment"] = json!(e.2);
+        }
+    }
+}
+
+/// A substitution reported live is dropped when the settled numbers contradict it: the player who
+/// went off is on the court in the next half minute, or the one who came on was there before.
+fn drop_contradicted_subs(frames: &mut [Value]) {
+    const NEAR: f64 = 30.0;
+    let mut seen: HashMap<(String, u64), Vec<f64>> = HashMap::new();
+    for fr in frames.iter() {
+        for p in fr["players"].as_array().into_iter().flatten() {
+            if let (Some(tm), Some(n)) = (p["team"].as_str(), p["jersey"].as_u64()) {
+                seen.entry((tm.to_string(), n)).or_default().push(fr["t"].as_f64().unwrap_or(0.0));
+            }
+        }
+    }
+    let within = |tm: &str, n: Option<u64>, a: f64, b: f64| {
+        let Some(v) = n.and_then(|n| seen.get(&(tm.to_string(), n))) else { return false };
+        v.iter().filter(|t| **t > a && **t < b).count() >= 3
+    };
+    for fr in frames.iter_mut() {
+        let Some(ev) = fr["events"].as_array_mut() else { continue };
+        ev.retain(|e| {
+            if e["type"] != "sub" || e["kind"] != "confirmed" {
+                return true;
+            }
+            let (t, tm) = (e["t"].as_f64().unwrap_or(0.0), e["team"].as_str().unwrap_or(""));
+            !(within(tm, e["out"].as_u64(), t, t + NEAR) || within(tm, e["in"].as_u64(), t - 2.0 * NEAR, t - NEAR))
+        });
+    }
+}
+
+pub fn read_frames(path: &Path) -> Result<Vec<Value>, String> {
+    let txt = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    txt.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()).map(|(i, l)| serde_json::from_str(l).map_err(|e| format!("{}:{}: {e}", path.display(), i + 1))).collect()
+}
+
+pub fn write_frames(path: &Path, frames: &[Value]) -> Result<(), String> {
+    let mut out = String::new();
+    for f in frames {
+        out.push_str(&f.to_string());
+        out.push('\n');
+    }
+    let tmp = path.with_extension("jsonl.tmp");
+    std::fs::write(&tmp, out).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// [`resolve_frames`] on a result file.
+pub fn resolve_file(path: &Path, readings: &[crate::resolve::Reading], squads: &[(crate::team::Team, u8)]) -> Result<(usize, usize), String> {
+    let mut frames = read_frames(path)?;
+    let n = resolve_frames(&mut frames, readings, squads, &Default::default());
+    // the squads travel with the result: a player whose number is never read still plays minutes
+    if let Some(f) = frames.first_mut() {
+        let of = |t| squads.iter().filter(|s| s.0 == t).map(|s| s.1).collect::<Vec<u8>>();
+        f["squads"] = json!({"home": of(crate::team::Team::Home), "away": of(crate::team::Team::Away)});
+    }
+    write_frames(path, &frames)?;
+    Ok(n)
+}
+
 /// Rewrite a result file (`run --json`) with the propagated identities.
 /// `lineup`: (players per team on the court, field length, width) for the elimination
 /// ([`lineup_fill`]) after the propagation along tracklets.
 pub fn backfill_file(path: &Path, lineup: Option<(usize, f64, f64)>) -> Result<usize, String> {
-    let txt = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut frames: Vec<Value> = txt.lines().enumerate().filter(|(_,l)|!l.trim().is_empty())
-        .map(|(i,l)|serde_json::from_str(l).map_err(|e|format!("{}:{}: {e}",path.display(),i+1)))
-        .collect::<Result<_,_>>()?;
+    let mut frames = read_frames(path)?;
     let mut n = backfill(&mut frames);
     if let Some((k, l, w)) = lineup {
         n += lineup_fill(&mut frames, k, l, w);
     }
     if n > 0 {
-        let mut out = String::with_capacity(txt.len() + n * 64);
-        for f in &frames {
-            out.push_str(&f.to_string());
-            out.push('\n');
-        }
-        let tmp = path.with_extension("jsonl.tmp");
-        std::fs::write(&tmp, out).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
+        write_frames(path, &frames)?;
     }
     Ok(n)
 }
@@ -203,6 +329,16 @@ mod tests {
     }
 
     #[test]
+    fn a_slot_that_changes_its_number_becomes_a_new_section() {
+        let mut f: Vec<Value> = (0..6).map(|i| fr(i as f64, "candidate", Some(if i < 3 { 8 } else { 24 }))).collect();
+        split_segments(&mut f);
+        let seg = |i: usize| f[i]["players"][0]["segment"].as_u64().unwrap();
+        assert_eq!((seg(0), seg(1), seg(3), seg(4)), (seg(2), seg(2), seg(5), seg(5)));
+        assert_ne!(seg(2), seg(3));
+        assert_eq!(f[0]["players"][1]["segment"], f[5]["players"][1]["segment"]); // no number: one section
+    }
+
+    #[test]
     fn number_runs_back_and_forth_along_the_tracklet() {
         let mut f: Vec<Value> = (0..10).map(|i| fr(i as f64, "unknown", None)).collect();
         for (i, item) in f.iter_mut().enumerate().take(8).skip(4) {
@@ -214,6 +350,24 @@ mod tests {
         assert_eq!(f[0]["players"][0]["identity"]["source"], "tracklet");
         assert_eq!(f[9]["players"][0]["jersey"], 34);
         assert_eq!(f[0]["players"][1]["jersey"], Value::Null); // other tracklet untouched
+    }
+
+    #[test]
+    fn a_substitution_the_numbers_contradict_is_dropped() {
+        let f = |out: u64| -> Vec<Value> {
+            (0..100).map(|i| {
+                let mut x = fr(i as f64, "candidate", Some(34));
+                if i == 50 {
+                    x["events"] = json!([{"type": "sub", "kind": "confirmed", "team": "home", "slot": 3, "out": out, "in": 12, "t": 50.0}]);
+                }
+                x
+            }).collect()
+        };
+        let (mut stays_on, mut fine) = (f(34), f(7));
+        drop_contradicted_subs(&mut stays_on);
+        drop_contradicted_subs(&mut fine);
+        assert_eq!(stays_on[50]["events"].as_array().unwrap().len(), 0);
+        assert_eq!(fine[50]["events"].as_array().unwrap().len(), 1);
     }
 
     #[test]

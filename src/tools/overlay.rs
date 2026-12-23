@@ -4,7 +4,7 @@
 //!
 //! ```json
 //! {"scoreboard": {"on": true, "preset": "classic", "anchor": "tl", "scale": 1.0, "opacity": 0.85,
-//!                 "clock": true, "period": true, "home": "TIG", "away": "MAN",
+//!                 "clock": true, "shot_clock": true, "period": true, "home": "TIG", "away": "MAN",
 //!                 "home_color": "#0042aa", "away_color": "#000000", "bg": "#10141a", "fg": "#ffffff",
 //!                 "period_fmt": "Q{n}"},
 //!  "watermark": {"on": true, "text": "RecoCam", "anchor": "tr", "scale": 1.0, "opacity": 0.5}}
@@ -107,6 +107,8 @@ pub struct Scoreboard {
     /// Opacity of the boxes (text is always opaque).
     pub opacity: f32,
     pub clock: bool,
+    /// The shot clock, when the result has one.
+    pub shot_clock: bool,
     pub period: bool,
     pub names: [String; 2],
     pub colors: [Rgb; 2],
@@ -138,6 +140,19 @@ pub struct Score {
     pub period: Option<u32>,
     /// Game clock in seconds.
     pub clock: Option<u32>,
+    /// `None`: the game has no shot clock that was read, no room is kept for it.
+    pub shot: Option<Shot>,
+}
+
+/// The shot clock as the display in the hall shows it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shot {
+    /// Dark (or hidden): the field stays, empty.
+    Dark,
+    /// Seconds left.
+    Left(u32),
+    /// Seconds of a time-out.
+    TimeOut(u32),
 }
 
 pub fn hex(s: &str) -> Option<Rgb> {
@@ -169,6 +184,7 @@ impl Overlay {
                 scale: f(b, "scale", 1.0).clamp(0.3, 4.0),
                 opacity: f(b, "opacity", 0.85).clamp(0.0, 1.0),
                 clock: b["clock"].as_bool() != Some(false),
+                shot_clock: b["shot_clock"].as_bool() != Some(false),
                 period: b["period"].as_bool() != Some(false),
                 names: [name("home", 0), name("away", 1)],
                 colors: [b["home_color"].as_str().and_then(hex).unwrap_or(colors[0]), b["away_color"].as_str().and_then(hex).unwrap_or(colors[1])],
@@ -398,6 +414,36 @@ fn visible(c: Rgb, bg: Rgb) -> Rgb {
     [0, 1, 2].map(|k| (c[k] as f32 * (1.0 - mix) + target * mix).round() as u8)
 }
 
+const AMBER: Rgb = [255, 184, 48];
+const RED: Rgb = [214, 40, 40];
+
+/// Text, text colour and - in the last five seconds - the colour behind it.
+fn shot_look(s: Shot, fg: Rgb) -> (String, Rgb, Option<Rgb>) {
+    match s {
+        Shot::Dark => (String::new(), fg, None),
+        Shot::TimeOut(v) => (format!(":{v:02}"), fg, None),
+        Shot::Left(v) if v <= 5 => (v.to_string(), [255, 255, 255], Some(RED)),
+        Shot::Left(v) => (v.to_string(), AMBER, None),
+    }
+}
+
+/// The field of the shot clock: always the same size, so nothing moves when it goes dark.
+#[allow(clippy::too_many_arguments)]
+fn shot_field(frame: &mut Frame, s: Shot, x: f32, y: f32, w: f32, h: f32, px: f32, r: f32, b: &Scoreboard) {
+    let (text, c, behind) = shot_look(s, b.fg);
+    match behind {
+        Some(red) => fill_rect(frame, x, y, w, h, red, 1.0, r),
+        None => fill_rect(frame, x, y, w, h, [0, 0, 0], 0.45 * b.opacity.max(0.4), r),
+    }
+    // amber on a light board needs the dark field at full strength
+    if behind.is_none() && on(b.bg) != [255, 255, 255] {
+        fill_rect(frame, x, y, w, h, [24, 28, 34], 1.0, r);
+    }
+    let time_out = matches!(s, Shot::TimeOut(_));
+    let (c, px) = if time_out { ([235, 238, 242], px * 0.82) } else { (c, px) };
+    text_centered(frame, &text, x + w / 2.0, y + h / 2.0, px, c, 1.0);
+}
+
 fn clock_text(s: u32) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
@@ -429,14 +475,17 @@ fn draw_scoreboard(frame: &mut Frame, b: &Scoreboard, s: &Score) {
     let m = 28.0 * u;
     let scores = [s.home.to_string(), s.away.to_string()];
     let info = info_line(b, s);
+    let shot = s.shot.filter(|_| b.shot_clock);
     let (bg, fg, op) = (b.bg, b.fg, b.opacity);
     match b.preset {
         Preset::Classic => {
             let (row, stripe, name_px, score_px, pad) = (50.0 * u, 9.0 * u, 28.0 * u, 34.0 * u, 16.0 * u);
             let name_w = b.names.iter().map(|n| text_width(n, name_px)).fold(0.0, f32::max).max(70.0 * u);
             let score_w = 74.0 * u;
-            let w = stripe + pad + name_w + pad + score_w;
-            let foot = if info.is_empty() { 0.0 } else { 34.0 * u };
+            // with a shot clock the foot has two fields; room for the longest clock, so it never moves
+            let info_w = if shot.is_some() && !info.is_empty() { text_width("Q4  00:00", 21.0 * u).max(text_width(&info, 21.0 * u)) + 20.0 * u } else { 0.0 };
+            let w = (stripe + pad + name_w + pad + score_w).max(info_w + score_w);
+            let foot = if shot.is_some() { 40.0 * u } else if info.is_empty() { 0.0 } else { 34.0 * u };
             let h = 2.0 * row + foot;
             let (x, y) = b.anchor.place(fw, fh, w, h, m);
             fill_rect(frame, x, y, w, h, bg, op, 8.0 * u);
@@ -449,7 +498,13 @@ fn draw_scoreboard(frame: &mut Frame, b: &Scoreboard, s: &Score) {
             }
             if foot > 0.0 {
                 fill_rect(frame, x, y + 2.0 * row, w, 1.0 * u.max(1.0), fg, 0.25, 0.0);
-                text_centered(frame, &info, x + w / 2.0, y + 2.0 * row + foot / 2.0, 21.0 * u, fg, 0.9);
+                let room = if let Some(sh) = shot {
+                    shot_field(frame, sh, x + w - score_w, y + 2.0 * row + 5.0 * u, score_w - 5.0 * u, foot - 10.0 * u, 26.0 * u, 5.0 * u, b);
+                    w - score_w
+                } else {
+                    w
+                };
+                text_centered(frame, &info, x + room / 2.0, y + 2.0 * row + foot / 2.0, 21.0 * u, fg, 0.9);
             }
         }
         Preset::Bar => {
@@ -458,7 +513,8 @@ fn draw_scoreboard(frame: &mut Frame, b: &Scoreboard, s: &Score) {
             let score_w = 78.0 * u;
             let mid_w = if info.is_empty() { 14.0 * u } else { text_width(&info, 22.0 * u) + 2.0 * pad };
             let stripe = 8.0 * u;
-            let w = 2.0 * (stripe + pad + name_w + pad + score_w) + mid_w;
+            let shot_w = if shot.is_some() { 58.0 * u } else { 0.0 };
+            let w = 2.0 * (stripe + pad + name_w + pad + score_w) + mid_w + shot_w;
             let (x, y) = b.anchor.place(fw, fh, w, h, m);
             fill_rect(frame, x, y, w, h, bg, op, 6.0 * u);
             // home: stripe | name | score ; away mirrored
@@ -473,7 +529,10 @@ fn draw_scoreboard(frame: &mut Frame, b: &Scoreboard, s: &Score) {
             if !info.is_empty() {
                 text_centered(frame, &info, mx + mid_w / 2.0, y + h / 2.0, 22.0 * u, fg, 0.9);
             }
-            let sx1 = mx + mid_w;
+            if let Some(sh) = shot {
+                shot_field(frame, sh, mx + mid_w, y, shot_w, h, 30.0 * u, 0.0, b);
+            }
+            let sx1 = mx + mid_w + shot_w;
             fill_rect(frame, sx1, y, score_w, h, b.colors[1], 1.0, 0.0);
             text_centered(frame, &scores[1], sx1 + score_w / 2.0, y + h / 2.0, score_px, on(b.colors[1]), 1.0);
             draw_text(frame, &b.names[1], sx1 + score_w + pad, y + h / 2.0 + name_px * 0.36, name_px, fg, 1.0);
@@ -485,7 +544,8 @@ fn draw_scoreboard(frame: &mut Frame, b: &Scoreboard, s: &Score) {
             let gaps = 10.0 * u;
             let tw: f32 = line.iter().map(|t| text_width(t, px)).sum::<f32>() + gaps * 4.0;
             let info_w = if info.is_empty() { 0.0 } else { text_width(&info, 18.0 * u) + 2.0 * pad };
-            let w = 2.0 * stripe + 2.0 * pad + tw + info_w;
+            let shot_w = if shot.is_some() { 40.0 * u + pad * 0.6 } else { 0.0 };
+            let w = 2.0 * stripe + 2.0 * pad + tw + info_w + shot_w;
             let (x, y) = b.anchor.place(fw, fh, w, h, m);
             fill_rect(frame, x, y, w, h, bg, op, h / 2.0);
             fill_rect(frame, x + h * 0.25, y + h * 0.25, stripe, h * 0.5, b.colors[0], 1.0, stripe / 2.0);
@@ -498,11 +558,15 @@ fn draw_scoreboard(frame: &mut Frame, b: &Scoreboard, s: &Score) {
             if !info.is_empty() {
                 draw_text(frame, &info, ax + stripe + pad, y + h / 2.0 + 18.0 * u * 0.36, 18.0 * u, fg, 0.8);
             }
+            if let Some(sh) = shot {
+                shot_field(frame, sh, x + w - 40.0 * u - 8.0 * u, y + 7.0 * u, 40.0 * u, h - 14.0 * u, 20.0 * u, (h - 14.0 * u) / 2.0, b);
+            }
         }
         Preset::Big => {
             let (score_px, name_px, pad) = (78.0 * u, 22.0 * u, 22.0 * u);
             let col = scores.iter().map(|s| text_width(s, score_px)).fold(0.0, f32::max).max(b.names.iter().map(|n| text_width(n, name_px)).fold(0.0, f32::max)).max(110.0 * u);
             let mid = if info.is_empty() { 40.0 * u } else { text_width(&info, 24.0 * u).max(40.0 * u) + pad };
+            let mid = if shot.is_some() { mid.max(96.0 * u) } else { mid };
             let (w, h) = (2.0 * col + mid + 2.0 * pad, 130.0 * u);
             let (x, y) = b.anchor.place(fw, fh, w, h, m);
             fill_rect(frame, x, y, w, h, bg, op, 12.0 * u);
@@ -516,7 +580,10 @@ fn draw_scoreboard(frame: &mut Frame, b: &Scoreboard, s: &Score) {
             if info.is_empty() {
                 text_centered(frame, ":", mx, y + 52.0 * u, score_px * 0.7, fg, 0.7);
             } else {
-                text_centered(frame, &info, mx, y + 56.0 * u, 24.0 * u, fg, 0.9);
+                text_centered(frame, &info, mx, y + if shot.is_some() { 36.0 } else { 56.0 } * u, 24.0 * u, fg, 0.9);
+            }
+            if let Some(sh) = shot {
+                shot_field(frame, sh, mx - 34.0 * u, y + 62.0 * u, 68.0 * u, 48.0 * u, 36.0 * u, 7.0 * u, b);
             }
         }
         Preset::Minimal => {
@@ -524,16 +591,21 @@ fn draw_scoreboard(frame: &mut Frame, b: &Scoreboard, s: &Score) {
             let line = format!("{} {}  :  {} {}", b.names[0], scores[0], scores[1], b.names[1]);
             let tw = text_width(&line, px);
             let info_px = 20.0 * u;
-            let h = px + if info.is_empty() { 0.0 } else { info_px * 1.5 };
+            let h = px + if info.is_empty() && shot.is_none() { 0.0 } else { info_px * 1.5 };
             let (x, y) = b.anchor.place(fw, fh, tw, h, m);
             let dot = 10.0 * u;
             text_shadow(frame, &line, x, y + px * 0.8, px, fg, 1.0);
             fill_rect(frame, x, y + px + 2.0 * u, text_width(&b.names[0], px), 4.0 * u, b.colors[0], 1.0, 2.0 * u);
             let aw = text_width(&b.names[1], px);
             fill_rect(frame, x + tw - aw, y + px + 2.0 * u, aw, 4.0 * u, b.colors[1], 1.0, 2.0 * u);
-            if !info.is_empty() {
-                let iw = text_width(&info, info_px);
-                text_shadow(frame, &info, x + (tw - iw) / 2.0, y + px + info_px * 1.35 + dot * 0.2, info_px, fg, 0.9);
+            let iw = text_width(&info, info_px);
+            // no box here either: amber digits beside the clock, red ones at the end
+            let (gap, sw) = if shot.is_some() { (if info.is_empty() { 0.0 } else { 14.0 * u }, text_width("00", info_px * 1.2)) } else { (0.0, 0.0) };
+            let (ix, base) = (x + (tw - iw - gap - sw) / 2.0, y + px + info_px * 1.35 + dot * 0.2);
+            text_shadow(frame, &info, ix, base, info_px, fg, 0.9);
+            if let Some(sh) = shot {
+                let (text, c, behind) = shot_look(sh, fg);
+                text_shadow(frame, &text, ix + iw + gap, base, info_px * 1.2, if behind.is_some() { [255, 82, 72] } else { c }, 1.0);
             }
         }
     }
@@ -557,6 +629,8 @@ pub struct Timeline {
     changes: Vec<(f64, u32, u32)>,
     /// (t, period, clock) of the board readings that had one.
     board: Vec<(f64, Option<u32>, Option<u32>)>,
+    /// (t, shot clock) after every change.
+    shot: Option<Vec<(f64, Shot)>>,
 }
 
 impl Timeline {
@@ -576,7 +650,17 @@ impl Timeline {
             changes.push((e.t, h, a));
         }
         let board = readings.iter().filter(|r| r.period.is_some() || r.clock.is_some()).map(|r| (r.t, r.period, r.clock)).collect();
-        Self { changes, board }
+        Self { changes, board, shot: None }
+    }
+
+    /// With the shot clock of the result ([`super::scoreboard::shot_course`]).
+    pub fn with_shot(mut self, c: Option<crate::scoreboard::shot::ShotCourse>) -> Self {
+        self.shot = c.map(|c| {
+            let c = c.bridged();
+            let show = c.shown();
+            c.changes.iter().map(|x| (x.t, show(x.t).map_or(Shot::Dark, |(v, to)| if to { Shot::TimeOut(v) } else { Shot::Left(v) }))).collect()
+        });
+        self
     }
 
     pub fn at(&self, t: f64) -> Score {
@@ -586,7 +670,8 @@ impl Timeline {
         let j = self.board.partition_point(|b| b.0 <= t);
         let period = self.board[..j].iter().rev().find_map(|b| b.1);
         let clock = (j > 0).then(|| self.board[j - 1]).filter(|b| t - b.0 < 3.0).and_then(|b| b.2);
-        Score { home, away, period, clock }
+        let shot = self.shot.as_ref().map(|c| c.partition_point(|x| x.0 <= t).checked_sub(1).map_or(Shot::Dark, |i| c[i].1));
+        Score { home, away, period, clock, shot }
     }
 }
 
@@ -605,7 +690,7 @@ mod tests {
             for a in ["tl", "tc", "tr", "ml", "mc", "mr", "bl", "bc", "br"] {
                 let o = Overlay::from_json(&json!({"scoreboard": {"on": true, "preset": p, "anchor": a, "scale": 1.0}, "watermark": {"on": true}}), ["Tigers", "Mantas"], [[0, 66, 170], [0, 0, 0]]);
                 let mut f = frame(640, 360);
-                o.draw(&mut f, Some(Score { home: 43, away: 66, period: Some(3), clock: Some(321) }));
+                o.draw(&mut f, Some(Score { home: 43, away: 66, period: Some(3), clock: Some(321), shot: Some(Shot::Left(14)) }));
                 assert!(f.rgb.iter().any(|&v| v != 90), "{p} {a} drew nothing");
             }
         }
@@ -623,13 +708,39 @@ mod tests {
     }
 
     #[test]
+    fn the_shot_clock_keeps_its_field_and_a_time_out_stays_one() {
+        let ch = |t: f64, v: Option<u32>| crate::scoreboard::shot::ShotChange { t, value: v, hidden: false };
+        let c = crate::scoreboard::shot::ShotCourse { changes: vec![ch(0.0, Some(8)), ch(1.0, Some(60)), ch(2.0, Some(25)), ch(3.0, Some(24)), ch(4.0, Some(3)), ch(5.0, None), ch(6.0, Some(24)), ch(7.0, Some(3))], seen: 1.0, end: 9.0 };
+        let tl = Timeline::default().with_shot(Some(c));
+        let at = |t: f64| tl.at(t).shot;
+        assert_eq!((at(0.5), at(1.5), at(3.5), at(4.5)), (Some(Shot::Left(8)), Some(Shot::TimeOut(60)), Some(Shot::TimeOut(24)), Some(Shot::TimeOut(3))));
+        assert_eq!((at(5.5), at(7.5), Timeline::default().at(1.0).shot), (Some(Shot::Dark), Some(Shot::Left(3)), None));
+        // dark, counting or red: everything else of the picture stays where it is
+        for p in Preset::ALL {
+            let o = Overlay::from_json(&json!({"scoreboard": {"on": true, "preset": p}}), ["Tigers", "Mantas"], [[0, 66, 170], [200, 0, 0]]);
+            let draw = |shot: Option<Shot>| {
+                let mut f = frame(1280, 720);
+                o.draw(&mut f, Some(Score { home: 43, away: 66, period: Some(3), clock: Some(321), shot }));
+                f.rgb
+            };
+            let changed = |a: &[u8], b: &[u8]| a.chunks_exact(3).zip(b.chunks_exact(3)).enumerate().filter(|(_, (x, y))| x != y).map(|(i, _)| i % 1280).fold((usize::MAX, 0), |m, x| (m.0.min(x), m.1.max(x)));
+            let dark = draw(Some(Shot::Dark));
+            for s in [Shot::Left(24), Shot::Left(3), Shot::TimeOut(45)] {
+                let (x0, x1) = changed(&dark, &draw(Some(s)));
+                assert!(x1 >= x0 && x1 - x0 <= 52, "{p} {s:?}: {x0}..{x1}");
+            }
+            assert_ne!(dark, draw(None), "{p}");
+        }
+    }
+
+    #[test]
     fn the_timeline_adds_up_the_baskets_and_keeps_the_period() {
         let e = |sid: u32, t: f64, team: &str, to: u32, retracted: bool| crate::live_score::parse_event(&json!({"type": "score", "sid": sid, "t": t, "team": team, "points": 2, "kind": "field_goal", "to": to, "retracted": retracted})).unwrap();
         let ev = vec![e(1, 10.0, "home", 2, false), e(2, 20.0, "away", 3, false), e(3, 25.0, "away", 6, true), e(4, 30.0, "home", 3, false)];
         let rd = vec![crate::scoreboard::Reading { t: 5.0, home: None, away: None, clock: Some(600), period: Some(2) }];
         let tl = Timeline::from_events(&ev, &rd);
-        assert_eq!(tl.at(0.0), Score { home: 0, away: 0, period: None, clock: None });
-        assert_eq!(tl.at(6.0), Score { home: 0, away: 0, period: Some(2), clock: Some(600) });
+        assert_eq!(tl.at(0.0), Score { home: 0, away: 0, period: None, clock: None, shot: None });
+        assert_eq!(tl.at(6.0), Score { home: 0, away: 0, period: Some(2), clock: Some(600), shot: None });
         assert_eq!((tl.at(26.0).home, tl.at(26.0).away), (2, 3));
         assert_eq!((tl.at(31.0).home, tl.at(31.0).away, tl.at(31.0).period, tl.at(31.0).clock), (3, 3, Some(2), None));
     }

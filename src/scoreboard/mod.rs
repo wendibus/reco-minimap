@@ -12,10 +12,12 @@
 //! Pure Rust, no dependencies; the JSON file and the video stream live in `tools::scoreboard`.
 
 pub mod cells;
+pub mod clock;
 pub mod detect;
 pub mod find;
 pub mod quad;
 pub mod seven_seg;
+pub mod shot;
 pub mod timeline;
 
 use quad::{Mat3, Quad};
@@ -190,6 +192,8 @@ pub struct Config {
     /// Video time (s) of the calibration frame: the board's position there is the reference
     /// for following its drift.
     pub time: Option<f64>,
+    /// The shot clock, a display of its own somewhere in the picture.
+    pub shot_clock: Option<shot::ShotCfg>,
 }
 
 /// Rectified-view rectangle -> the largest axis-parallel frame rectangle inside the mapped quad.
@@ -253,6 +257,9 @@ impl Config {
             if f.rect[2] <= 1.0 || f.rect[3] <= 1.0 {
                 return Err(format!("{name}: rect has no area"));
             }
+        }
+        if self.shot_clock.as_ref().is_some_and(|c| !quad::is_valid_quad(&c.corners)) {
+            return Err("shot_clock.corners is not a valid quad".into());
         }
         if !(0.0..=1.0).contains(&self.detect.percentile) {
             return Err("detect.percentile must be 0..1".into());
@@ -331,7 +338,7 @@ mod tests {
     #[test]
     fn region_covers_fields_on_even_pixels() {
         let f = |x: f64| FieldCfg { rect: [x, 41.0, 51.0, 31.0], digits: 2, gap_ratio: 0.25, slant: 0.0, colon: 0.0 };
-        let c = Config { frame: [1280, 720], board: None, detect: DetectCfg::default(), left_score: f(101.0), right_score: f(401.0), clock: f(251.0), period: None, home: HomeSide::Left, time: None };
+        let c = Config { frame: [1280, 720], board: None, detect: DetectCfg::default(), left_score: f(101.0), right_score: f(401.0), clock: f(251.0), period: None, home: HomeSide::Left, time: None, shot_clock: None };
         // video at half the calibration size
         let [x, y, w, h] = c.region(640, 360, 4);
         assert!(x % 2 == 0 && y % 2 == 0 && w % 2 == 0 && h % 2 == 0);

@@ -407,6 +407,7 @@ fn main() {
         "svg" => cmd_svg(&o, &input),
         "run" => cmd_run(&o, &input),
         "replay" => cmd_replay(&o, &input),
+        "players" => cmd_players(&o, &input),
         "render" => cmd_render(&o, &input),
         "simulate" => cmd_simulate(&o, &input),
         "clean-plate" => cmd_clean_plate(&o, &input),
@@ -584,10 +585,29 @@ fn cmd_scoreboard(o: &Opts, input: &str) {
     let (start, dur) = (t_start(o), t_duration(o));
     let end = dur.map(|d| start + d).or(info.duration);
     let mut prog = progress::Throttle::new(std::time::Duration::from_millis(500));
-    let rs = reco_minimap::tools::scoreboard::read_video(input, &info, &cfg, start, dur, |t| {
+    let (mut rs, course) = reco_minimap::tools::scoreboard::read_video(input, &info, &cfg, start, dur, |t| {
         prog.report(end.filter(|e| *e > start).map(|e| (t - start) / (e - start)), None, &tr!("Video bei {}", "video at {}", "vidéo à {}", "vídeo en {}", fmt_clock(t)));
     })
     .unwrap_or_else(|e| fail(e));
+    // put the clock into a finished result, without analysing the players again
+    if let Some(p) = o.s("into") {
+        let n = reco_minimap::tools::scoreboard::apply_board_file(std::path::Path::new(p), &course, cfg.home).unwrap_or_else(|e| fail(e));
+        if n == 0 {
+            eprintln!("{}", trs!("Keine Spieluhr erkannt – {p} bleibt unverändert.", "No game clock found – the result stays as it is.", "Aucune horloge trouvée – le résultat reste inchangé.", "No se encontró reloj – el resultado no cambia.").replace("{p}", p));
+        } else {
+            eprintln!("{}", tr!("Uhr und Spielstand in {p} eingetragen: {n} Ablesungen", "Clock and score written into {p}: {n} readings", "Horloge et score inscrits dans {p} : {n} lectures", "Reloj y marcador escritos en {p}: {n} lecturas"));
+            let turned = settle_columns(o, p, &o.s("court").map(|c| load_court(c).1).unwrap_or_else(SportProfile::basketball));
+            if turned {
+                rs.iter_mut().for_each(|r| std::mem::swap(&mut r.home, &mut r.away));
+            }
+        }
+    }
+    if let Some(m) = reco_minimap::tools::scoreboard::shot_report(&cfg, &course) {
+        eprintln!("{m}");
+    }
+    if let (Some(p), Some(c)) = (o.s("into"), &course.shot) {
+        reco_minimap::tools::scoreboard::apply_shot_file(std::path::Path::new(p), c).unwrap_or_else(|e| fail(e));
+    }
     // raw readings (two per second, unsure parts empty) -> the course of the game
     if let Some(p) = o.s("raw") {
         let lines: Vec<String> = rs.iter().map(|r| reco_minimap::tools::scoreboard::reading_json(r).to_string()).collect();
@@ -1236,13 +1256,33 @@ fn cmd_reel(o: &Opts, input: &str) {
     }
 }
 
+/// `stats --report`: shooters, misses, fouls, minutes and substitutions from the official match report.
+fn add_match_report(r: &mut serde_json::Value, path: &str, frames: &[serde_json::Value], profile: &SportProfile) {
+    use reco_minimap::tools::match_report::{apply, Report};
+    if profile.id != "basketball" || profile.goals.len() != 2 {
+        fail::<()>(trs!("--report gibt es nur für Basketball", "--report is for basketball only", "--report n'existe que pour le basket", "--report solo existe para baloncesto"));
+    }
+    let txt = std::fs::read_to_string(path).unwrap_or_else(|e| fail(format!("{path}: {e}")));
+    let rep = Report::parse(&txt).unwrap_or_else(|e| fail(format!("{path}: {e}")));
+    let n = apply(r, &rep, frames, [profile.goals[0], profile.goals[1]]);
+    let all = rep.events.len();
+    eprintln!("{}", tr!("Spielbericht: {all} Ereignisse, {n} davon im Video verortet", "Match report: {all} events, {n} of them located in the video", "Feuille de match : {all} événements, dont {n} situés dans la vidéo", "Acta del partido: {all} acciones, {n} de ellas localizadas en el vídeo"));
+    for (i, what) in rep.problems() {
+        let e = &rep.events[i];
+        eprintln!("{}", tr!("  passt nicht (Viertel {}, {}): {what}", "  does not fit (period {}, {}): {what}", "  incohérent (période {}, {}) : {what}", "  no encaja (periodo {}, {}): {what}", e.period, e.clock.map(|c| format!("{}:{:02}", c / 60, c % 60)).unwrap_or("?".into())));
+    }
+}
+
 fn cmd_stats(o: &Opts, path: &str) {
     if o.has("json") {
         // machine-readable statistics per sport (the charts in the interface)
         let profile = o.s("court").map(|p| load_court(p).1).unwrap_or_else(SportProfile::basketball);
         let txt = std::fs::read_to_string(path).unwrap_or_else(|e| fail(format!("{path}: {e}")));
         let frames: Vec<serde_json::Value> = txt.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
-        let r = reco_minimap::tools::stats::report_with(&profile, &frames, direction_opt(o));
+        let mut r = reco_minimap::tools::stats::report_with(&profile, &frames, direction_opt(o));
+        if let Some(p) = o.s("report") {
+            add_match_report(&mut r, p, &frames, &profile);
+        }
         match o.s("json").filter(|v| !v.is_empty() && *v != "true") {
             Some(out) => std::fs::write(out, serde_json::to_string_pretty(&r).unwrap()).unwrap_or_else(|e| fail(format!("{out}: {e}"))),
             None => println!("{}", serde_json::to_string_pretty(&r).unwrap()),
@@ -1527,6 +1567,7 @@ fn cmd_colors(o: &Opts, input: &str) {
 
 struct Numbers {
     reader: NumberReader,
+    bars: Bars,
     min_h: f32,
     max_reads: usize,
     last_reads: HashMap<(u32,u32),f64>,
@@ -1534,6 +1575,46 @@ struct Numbers {
     accepted: usize,
     /// Heights (px in the OCR source) of the players seen, to judge whether the source is big enough.
     heights: Vec<f32>,
+}
+
+/// The "11", which the recognition model does not see (`ocr::two_bars`), for teams that have one.
+#[derive(Default)]
+struct Bars {
+    home: bool,
+    away: bool,
+    /// When a slot was last found (or tried, live).
+    last: HashMap<(u32, u32), f64>,
+}
+
+impl Bars {
+    fn new(c: &Config) -> Self {
+        Bars { home: c.roster_home.contains(&11), away: c.roster_away.contains(&11), last: HashMap::new() }
+    }
+
+    /// Slots that show an "11" now. The same picture is not reported again for half a second;
+    /// `sparing`: not looked at again either (live).
+    fn look(&mut self, mm: &Minimap, src: &Frame, t: f64, sparing: bool) -> Vec<(u32, u32, f32)> {
+        if !self.home && !self.away {
+            return Vec::new();
+        }
+        self.last.retain(|_, at| t >= *at && t - *at < 0.5);
+        let mut found = Vec::new();
+        for tr in mm.tracker().tracks().iter().filter(|x| !x.referee && x.state == reco_minimap::tracker::TrackState::Visible && (x.last_seen - t).abs() < 1e-6) {
+            let has = match tr.team { Team::Home => self.home, Team::Away => self.away, Team::Unknown => true };
+            let Some(bb) = tr.bbox.filter(|_| has && !self.last.contains_key(&(tr.id, tr.segment))) else { continue };
+            let (x0, y0, x1, y1) = ocr::torso_rect(src, &bb);
+            let (w, h, rgb) = src.crop_rgb(x0, y0, x1, y1);
+            let crop = ocr::Crop { w, h, rgb };
+            let hit = ocr::two_bars(&crop).is_some();
+            if hit || sparing {
+                self.last.insert((tr.id, tr.segment), t);
+            }
+            if hit {
+                found.push((tr.id, tr.segment, ocr::crop_quality(&crop)));
+            }
+        }
+        found
+    }
 }
 
 /// `--numbers`: load the OCR model and the roster options into the config. Returns the reader if enabled.
@@ -1549,13 +1630,25 @@ fn numbers_setup(o: &Opts, mcfg: &mut Config) -> Option<Numbers> {
     let path = o.s("ocr-model").map(std::path::PathBuf::from).unwrap_or_else(ocr::default_model_path);
     let reader = NumberReader::load(&path).unwrap_or_else(|e| fail(e));
     eprintln!("{}", tr!("Trikotnummern: an (Kader Heim {:?}, Gast {:?}; leer = freie Erkennung)", "Jersey numbers: on (roster home {:?}, away {:?}; empty = free reading)", "Numéros de maillot : activés (effectif domicile {:?}, visiteurs {:?} ; vide = lecture libre)", "Dorsales: activados (plantilla local {:?}, visitante {:?}; vacío = lectura libre)", mcfg.roster_home, mcfg.roster_away));
-    Some(Numbers { reader, min_h: o.f("ocr-min-h", 45.0) as f32, max_reads: o.u("ocr-max", 4), last_reads: HashMap::new(), tries: 0, accepted: 0, heights: Vec::new() })
+    Some(Numbers { reader, bars: Bars::new(mcfg), min_h: o.f("ocr-min-h", 45.0) as f32, max_reads: o.u("ocr-max", 4), last_reads: HashMap::new(), tries: 0, accepted: 0, heights: Vec::new() })
 }
 
 /// Try to read numbers of the players seen in this frame. `src` is the frame to crop from (a higher-resolution
 /// version of the panorama if available; bbox coordinates are normalized, so resolution does not matter).
 /// `prio`: tracklets read first and as often as possible (e.g. the candidates of a score).
 fn read_numbers(nm: &mut Numbers, mm: &mut Minimap, src: &Frame, t: f64, prio: &[(u32, u32)]) -> Vec<serde_json::Value> {
+    // an "11" is found without the model: one reading per slot and frame, so it is not read again
+    let mut records=Vec::new();
+    for (id,segment,quality) in nm.bars.look(mm,src,t,false) {
+        let reading=ocr::eleven();
+        if let Some(tr)=mm.tracker().tracks().iter().find(|tr|tr.id==id && tr.segment==segment) {
+            records.push(reco_minimap::tools::cache::record(tr,&reading,quality));
+        }
+        nm.last_reads.insert((id,segment),t);
+        nm.tries+=1;
+        if mm.add_number_probs(id,&reading.probs,reading.steps).is_some() {nm.accepted+=1;}
+    }
+    let elevens=records.len();
     let mut cands=Vec::new();
     nm.last_reads.retain(|_,at|t>=*at && t-*at<30.0);
     for tr in mm.tracker().tracks().iter().filter(|x|!x.referee && x.state==reco_minimap::tracker::TrackState::Visible && (x.last_seen-t).abs()<1e-6) {
@@ -1563,6 +1656,7 @@ fn read_numbers(nm: &mut Numbers, mm: &mut Minimap, src: &Frame, t: f64, prio: &
         let height=bb.h*src.h as f32;
         if nm.heights.len()<5000 {nm.heights.push(height);}
         if height<nm.min_h {continue;}
+        if records[..elevens].iter().any(|r|r["id"]==tr.id && r["segment"]==tr.segment) {continue;}
         let first=prio.contains(&(tr.id,tr.segment));
         let interval=if first {0.0} else if tr.confirmed.is_some_and(|n|tr.jersey.score_of(n)>=8.0) {2.0} else if tr.confirmed.is_some() {0.8} else {0.25};
         if nm.last_reads.get(&(tr.id,tr.segment)).is_some_and(|at|t-*at<interval) {continue;}
@@ -1573,7 +1667,6 @@ fn read_numbers(nm: &mut Numbers, mm: &mut Minimap, src: &Frame, t: f64, prio: &
         if quality>0.0 {cands.push((tr.id,tr.segment,tr.confirmed.is_some() && !first,quality,crop));}
     }
     cands.sort_by(|a,b|(!prio.contains(&(a.0,a.1))).cmp(&!prio.contains(&(b.0,b.1))).then(a.2.cmp(&b.2)).then(b.3.total_cmp(&a.3)).then(a.0.cmp(&b.0)));
-    let mut records=Vec::new();
     for (id,segment,_,quality,crop) in cands.into_iter().take(nm.max_reads) {
         nm.last_reads.insert((id,segment),t);
         nm.tries+=1;
@@ -1715,7 +1808,8 @@ fn cmd_live(o: &Opts, input: &str) {
     mcfg.referee_rgb = o.s("ref-color").and_then(parse_hex);
     teams.apply(&mut mcfg);
     mcfg.tracker.spawn_conf = { let (low, high) = thr_players(o); if low < high { high } else { 0.0 } };
-    let mut numbers = numbers_setup(o, &mut mcfg).map(|nm| BackgroundOcr::new(nm.reader,nm.min_h,nm.max_reads));
+    let mut bars = Bars::default();
+    let mut numbers = numbers_setup(o, &mut mcfg).map(|mut nm| { bars = std::mem::take(&mut nm.bars); nm }).map(|nm| BackgroundOcr::new(nm.reader,nm.min_h,nm.max_reads));
     // `--scoreboard`: the hall scoreboard; with basketball also who scored. A file or a network stream
     // gets its own small ffmpeg stream of the board region (as `run`): every frame of the board, not only
     // the few analysed ones. A camera can be opened once only, there the analysed frames are read.
@@ -1857,6 +1951,12 @@ fn cmd_live(o: &Opts, input: &str) {
             }
         }
         let state = mm.process(t, &dets);
+        if numbers.is_some() {
+            for (id, _, _) in bars.look(&mm, &frame, t, true) {
+                let r = ocr::eleven();
+                if mm.add_number_probs(id, &r.probs, r.steps).is_some() { ocr_applied += 1; }
+            }
+        }
         if let Some(nm) = numbers.as_mut() {
             if nm.ready() && t-last_ocr >= ocr_interval {
                 let mut candidates: Vec<_>=mm.tracker().tracks().iter().filter(|tr|!tr.referee && tr.state==reco_minimap::tracker::TrackState::Visible && (tr.last_seen-t).abs()<1e-6)
@@ -2128,11 +2228,19 @@ fn cmd_run(o: &Opts, input: &str) {
         let c = reco_minimap::team::TeamClassifier::new(home, away).with_keepers(if mcfg.keepers_enabled { teams.home_gk } else { None }, if mcfg.keepers_enabled { teams.away_gk } else { None });
         match mcfg.referee_rgb { Some(r) => c.with_referee(r), None => c }
     };
+    mcfg.keep_readings = !o.has("no-backfill");
+    let squads = squads_of(&mcfg);
+    if o.has("players") && (o.s("json").is_none() || numbers.is_none() || squads.is_empty()) {
+        fail::<()>(trs!("--players braucht --json, --numbers und beide Kader (--roster-home, --roster-away)", "--players needs --json, --numbers and both squads (--roster-home, --roster-away)", "--players a besoin de --json, --numbers et des deux effectifs (--roster-home, --roster-away)", "--players necesita --json, --numbers y ambas plantillas (--roster-home, --roster-away)"));
+    }
+    // the detections are needed for `--players`, whether they are to be kept or not
+    let dets_path: Option<String> = o.s("dets").map(str::to_string).or_else(|| o.s("json").filter(|_| o.has("players")).map(|j| format!("{j}.dets.tmp")));
     let mut mm = Minimap::new(mcfg, Box::new(projector));
     let (mut n_player, mut n_ref, mut n_ball, mut n_unknown, mut n_refcolor) = (0usize, 0usize, 0usize, 0usize, 0usize);
 
     let codec = Codec::H264(o.s("vcodec").unwrap_or("auto").to_string());
     let (mut w_min, mut w_alpha, mut w_pip, mut jsonl) = (None, None, None, None);
+    let r_min_theme = theme.clone();
     let r_min = Renderer::with_profile(theme.clone(), profile.clone());
     if let Some(p) = o.s("minimap") {
         let (w, h) = r_min.size();
@@ -2166,7 +2274,7 @@ fn cmd_run(o: &Opts, input: &str) {
     if let Some(p) = o.s("json") {
         jsonl = Some(std::io::BufWriter::new(std::fs::File::create(p).unwrap_or_else(|e| fail(format!("{p}: {e}")))));
     }
-    let mut dets_out = o.s("dets").map(|p| std::io::BufWriter::new(std::fs::File::create(p).unwrap_or_else(|e| fail(format!("{p}: {e}")))));
+    let mut dets_out = dets_path.as_deref().map(|p| std::io::BufWriter::new(std::fs::File::create(p).unwrap_or_else(|e| fail(format!("{p}: {e}")))));
     // what a live ticker would have shown for this video (liveticker.json)
     let mut tsim = o.s("ticker-json").map(|_| reco_minimap::tools::ticker_sim::TickerSim::new(ticker_cfg(o, &profile.id)));
     if w_min.is_none() && w_alpha.is_none() && w_pip.is_none() && jsonl.is_none() && dets_out.is_none() && tsim.is_none() {
@@ -2199,6 +2307,9 @@ fn cmd_run(o: &Opts, input: &str) {
     let mut n_board = 0usize;
     // all raw readings of the board, for the course of the game at the end
     let mut board_raw: Vec<reco_minimap::scoreboard::Reading> = Vec::new();
+    let mut look_at: HashMap<u32, f64> = HashMap::new();
+    let board_home = o.s("scoreboard").and_then(|p| reco_minimap::tools::scoreboard::load(p).ok()).map(|c| c.home).unwrap_or(reco_minimap::scoreboard::HomeSide::Left);
+    let mut board_course = reco_minimap::scoreboard::clock::BoardCourse::default();
     // every frame line is written one frame late, so readings that arrive later still find their frame
     let mut held: Option<serde_json::Value> = None;
     fn emit_frame(v: serde_json::Value, tsim: &mut Option<reco_minimap::tools::ticker_sim::TickerSim>, jsonl: &mut Option<std::io::BufWriter<std::fs::File>>) {
@@ -2284,9 +2395,13 @@ fn cmd_run(o: &Opts, input: &str) {
         } else {Vec::new()};
         let ocr_time=ocr_start.elapsed();
         d_ocr+=ocr_time;
+        let looks = if numbers.is_some() && !squads.is_empty() { see_players(&mut mm, &frame, t, &readings, &mut look_at) } else { Vec::new() };
         if let Some(w) = dets_out.as_mut() {
             let mut row=dets_json(t,&dets);
             row["ocr"]=serde_json::json!(readings);
+            if !looks.is_empty() {
+                row["look"]=serde_json::json!(looks);
+            }
             writeln!(w,"{row}").unwrap_or_else(|e|fail(e));
         }
         log_events(&state.events);
@@ -2385,7 +2500,13 @@ fn cmd_run(o: &Opts, input: &str) {
     if let Some(mut last) = held.take() {
         if let Some(b) = board.take() {
             let tl = last["t"].as_f64().unwrap_or(0.0);
-            attach_board(&mut last, b.finish_until(tl), &mut n_board, &mut board_raw);
+            let (rest, course) = b.finish_until(tl);
+            attach_board(&mut last, rest, &mut n_board, &mut board_raw);
+            reco_minimap::tools::scoreboard::apply_board(&mut board_raw, &course, board_home);
+            if let Some(m) = o.s("scoreboard").and_then(|p| reco_minimap::tools::scoreboard::load(p).ok()).and_then(|c| reco_minimap::tools::scoreboard::shot_report(&c, &course)) {
+                eprintln!("\n{m}");
+            }
+            board_course = course;
         }
         emit_frame(last, &mut tsim, &mut jsonl);
     }
@@ -2450,19 +2571,62 @@ fn cmd_run(o: &Opts, input: &str) {
     if let Some(mut j) = jsonl {
         let _ = j.flush();
         drop(j);
+        if let Some(p) = o.s("json") {
+            if let Err(e) = reco_minimap::tools::scoreboard::apply_board_file(std::path::Path::new(p), &board_course, board_home) {
+                eprintln!("{e}");
+            }
+            if let Some(c) = &board_course.shot {
+                if let Err(e) = reco_minimap::tools::scoreboard::apply_shot_file(std::path::Path::new(p), c) {
+                    eprintln!("{e}");
+                }
+            }
+        }
         // a video can look back: numbers along whole tracklets
         if numbers.is_some() && !o.has("no-backfill") {
             if let Some(p) = o.s("json") {
-                match reco_minimap::tools::backfill::backfill_file(std::path::Path::new(p), Some((profile.team_size, profile.field.length as f64, profile.field.width as f64))) {
-                    Ok(n) if n > 0 => eprintln!("{}", tr!("Nummern entlang der Spuren ergänzt: {n} Einträge", "Numbers propagated along tracklets: {n} entries", "Numéros propagés le long des pistes : {n} entrées", "Dorsales propagados a lo largo de las pistas: {n} entradas")),
-                    Ok(_) => {}
+                match settle_numbers(p, &mm, &squads, &profile) {
+                    Ok(()) => {}
                     Err(e) => eprintln!("{}", tr!("Nummern-Ergänzung übersprungen: {e}", "Number propagation skipped: {e}", "Propagation des numéros ignorée : {e}", "Propagación de dorsales omitida: {e}")),
                 }
             }
         }
     }
+    if let (Some(p), true) = (o.s("json"), o.s("scoreboard").is_some()) {
+        settle_columns(o, p, &profile);
+    }
     if let Some(mut w) = dets_out {
         let _ = w.flush();
+        drop(w);
+        // the numbers read tell which team a player is in: were the shirt colours right?
+        if let Some(text) = dets_path.as_deref().filter(|_| numbers.is_some()).and_then(|p| std::fs::read_to_string(p).ok()) {
+            let of = |t| squads.iter().filter(|s| s.0 == t).map(|s| s.1).collect::<Vec<u8>>();
+            if let Some(c) = shirt_check_file(&text, home, away, &of(reco_minimap::team::Team::Home), &of(reco_minimap::team::Team::Away)) {
+                say_shirt_check(&c, home, away, false);
+            }
+        }
+    }
+    if let (true, Some(d), Some(j)) = (o.has("players"), dets_path.as_deref(), o.s("json")) {
+        let applied = settle_players(o, input, d, j, &profile, &cal, &squads, (home, away), (&info, every as u32, t_start, t_duration(o)));
+        if o.s("dets").is_none() {
+            let _ = std::fs::remove_file(d);
+        }
+        if applied {
+            // the minimaps drawn during the run still show the numbers of the live vote
+            let mut outs = Vec::new();
+            if let Some(p) = o.s("minimap") {
+                outs.push((p, Renderer::with_profile(r_min_theme.clone(), profile.clone()), &codec));
+            }
+            let prores = Codec::ProRes4444;
+            if let Some(p) = o.s("alpha") {
+                let mut th = r_min_theme.clone();
+                th.background_alpha = (o.f("alpha-bg", 0.0).clamp(0.0, 1.0) * 255.0) as u8;
+                outs.push((p, Renderer::with_profile(th, profile.clone()), &prores));
+            }
+            redraw_minimaps(j, outs, map_fps, if smooth { every as u32 } else { 1 });
+            if o.s("pip").is_some() {
+                eprintln!("{}", tr!("Hinweis: Das Panorama-Video zeigt noch die Nummern von vorher. Neu erstellen: reco-minimap render {j} --video … --pip …", "Note: the panorama video still shows the earlier numbers. To make it again: reco-minimap render {j} --video … --pip …", "Remarque : la vidéo panoramique montre encore les anciens numéros. La refaire : reco-minimap render {j} --video … --pip …", "Nota: el vídeo panorámico aún muestra los dorsales anteriores. Para rehacerlo: reco-minimap render {j} --video … --pip …"));
+            }
+        }
     }
     if let (Some(ts), Some(p)) = (tsim, o.s("ticker-json")) {
         ts.write(std::path::Path::new(p), input, o.s("ticker-export").map(std::path::Path::new)).unwrap_or_else(|e| fail(e));
@@ -2510,6 +2674,112 @@ fn dets_from_json(v: &serde_json::Value) -> Option<(f64, Vec<Det>)> {
         out.push(d);
     }
     Some((t, out))
+}
+
+/// Keep what the players in view look like: twice a second, and whenever a number was read (the
+/// numbers teach which look is whose). Returns the records for the detections file.
+fn see_players(mm: &mut Minimap, frame: &reco_minimap::tools::video::Frame, t: f64, readings: &[serde_json::Value], last: &mut HashMap<u32, f64>) -> Vec<serde_json::Value> {
+    let read: Vec<u64> = readings.iter().filter_map(|r| r["id"].as_u64()).collect();
+    let due: Vec<(u32, reco_minimap::tracker::BBox)> = mm
+        .tracker()
+        .tracks()
+        .iter()
+        .filter(|tr| !tr.referee && (tr.last_seen - t).abs() < 1e-6)
+        .filter(|tr| read.contains(&(tr.id as u64)) || last.get(&tr.id).is_none_or(|l| t - l >= 0.5 || t < *l))
+        .filter_map(|tr| Some((tr.id, tr.bbox?)))
+        .collect();
+    let (w, h) = (frame.w as f32, frame.h as f32);
+    let mut out = Vec::new();
+    for (id, b) in due {
+        // a little narrower than the box: less floor, fewer neighbours
+        let (hw, hh) = (0.375 * b.w * w, 0.5 * b.h * h);
+        let (cw, ch, rgb) = frame.crop_rgb((b.cx * w - hw) as i64, (b.cy * h - hh + 2.0) as i64, (b.cx * w + hw) as i64, (b.cy * h + hh - 2.0) as i64);
+        let Some(d) = reco_minimap::look::describe(cw, ch, &rgb) else { continue };
+        last.insert(id, t);
+        mm.add_look(id, d);
+        if let Some(tr) = mm.tracker().tracks().iter().find(|x| x.id == id) {
+            out.push(reco_minimap::tools::cache::record_look(tr, &d));
+        }
+    }
+    out
+}
+
+/// All players of both squads, or nothing unless both squad lists are known.
+fn squads_of(c: &Config) -> Vec<(reco_minimap::team::Team, u8)> {
+    use reco_minimap::team::Team;
+    if c.roster_home.is_empty() || c.roster_away.is_empty() {
+        return Vec::new();
+    }
+    c.roster_home.iter().map(|n| (Team::Home, *n)).chain(c.roster_away.iter().map(|n| (Team::Away, *n))).collect()
+}
+
+/// Numbers of a finished video: with both squads known, decided for the whole game at once;
+/// otherwise carried along each tracklet.
+fn settle_numbers(path: &str, mm: &Minimap, squads: &[(reco_minimap::team::Team, u8)], profile: &SportProfile) -> Result<(), String> {
+    use reco_minimap::tools::backfill;
+    let p = std::path::Path::new(path);
+    if squads.is_empty() {
+        let n = backfill::backfill_file(p, Some((profile.team_size, profile.field.length as f64, profile.field.width as f64)))?;
+        if n > 0 {
+            eprintln!("{}", tr!("Nummern entlang der Spuren ergänzt: {n} Einträge", "Numbers propagated along tracklets: {n} entries", "Numéros propagés le long des pistes : {n} entrées", "Dorsales propagados a lo largo de las pistas: {n} entradas"));
+        }
+        return Ok(());
+    }
+    // numbers read, plus what the players look like (learnt from the clear numbers of this game)
+    let mut evidence = mm.readings().to_vec();
+    evidence.extend(reco_minimap::look::readings(mm.looks(), mm.readings()));
+    evidence.sort_by(|a, b| a.t.total_cmp(&b.t));
+    let (n, all) = backfill::resolve_file(p, &evidence, squads)?;
+    let pc = 100.0 * n as f64 / all.max(1) as f64;
+    eprintln!("{}", tr!("Nummern über das ganze Spiel aufgelöst: {pc:.0} % der Spieler-Einträge belegt, der Rest bleibt offen", "Numbers settled over the whole game: {pc:.0} % of the player entries backed by readings, the rest stays open", "Numéros résolus sur tout le match : {pc:.0} % des entrées de joueurs confirmées, le reste demeure ouvert", "Dorsales resueltos en todo el partido: {pc:.0} % de las entradas de jugadores confirmadas, el resto queda abierto"));
+    Ok(())
+}
+
+fn shirt_check_file(text: &str, home: [u8; 3], away: [u8; 3], squad_home: &[u8], squad_away: &[u8]) -> Option<reco_minimap::tools::cache::ShirtCheck> {
+    if squad_home.is_empty() || squad_away.is_empty() {
+        return None;
+    }
+    let frames = text.lines().skip(1).filter(|l| l.contains("\"probs\"")).filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok());
+    reco_minimap::tools::cache::shirt_check(frames, home, away, squad_home, squad_away)
+}
+
+/// Basketball: do the columns of the scoreboard belong to the teams as set? Corrects the result (`true`: exchanged).
+fn settle_columns(o: &Opts, path: &str, profile: &SportProfile) -> bool {
+    if profile.id != "basketball" || profile.goals.len() != 2 {
+        return false;
+    }
+    let keep = o.has("keep-columns");
+    match reco_minimap::tools::board_teams::settle_file(std::path::Path::new(path), [profile.goals[0], profile.goals[1]], keep) {
+        Ok(c) if c.wrong() => {
+            let (n, all) = (c.swapped, c.swapped + c.as_set);
+            eprintln!("{}", tr!("ACHTUNG Anzeigetafel: Bei {n} von {all} Körben standen die Teams so, als gehörten die beiden Punktespalten andersherum.", "WARNING scoreboard: before {n} of {all} baskets the teams stood as if the two score columns were the other way round.", "ATTENTION tableau d'affichage : avant {n} paniers sur {all}, les équipes étaient placées comme si les deux colonnes de points étaient inversées.", "ATENCIÓN marcador: antes de {n} de {all} canastas los equipos estaban colocados como si las dos columnas de puntos estuvieran al revés."));
+            eprintln!("{}", if keep {
+                trs!("Die Einstellung bleibt (--keep-columns). Bitte in der Kalibrierung der Tafel prüfen, auf welcher Seite Heim steht.", "The setting stays (--keep-columns). Please check in the board calibration which side is home.", "Le réglage est conservé (--keep-columns). Vérifiez dans le calibrage du tableau de quel côté se trouve le domicile.", "El ajuste se mantiene (--keep-columns). Comprueba en la calibración del marcador en qué lado está el local.")
+            } else {
+                trs!("Heim und Gast sind im Ergebnis getauscht (--keep-columns behält die Einstellung). Bitte auch in der Kalibrierung der Tafel ändern.", "Home and away are exchanged in the result (--keep-columns keeps the setting). Please change it in the board calibration, too.", "Domicile et extérieur sont échangés dans le résultat (--keep-columns garde le réglage). Modifiez-le aussi dans le calibrage du tableau.", "Local y visitante se han intercambiado en el resultado (--keep-columns mantiene el ajuste). Cámbialo también en la calibración del marcador.")
+            });
+            !keep
+        }
+        Ok(_) => false,
+        Err(e) => {
+            eprintln!("{e}");
+            false
+        }
+    }
+}
+
+fn say_shirt_check(c: &reco_minimap::tools::cache::ShirtCheck, home: [u8; 3], away: [u8; 3], fixed: bool) {
+    if !c.wrong() {
+        return;
+    }
+    use reco_minimap::tools::colors::hex;
+    let (now, new, h0, a0, h, a) = (c.now * 100.0, c.measured * 100.0, hex(home), hex(away), hex(c.home), hex(c.away));
+    eprintln!("{}", tr!("ACHTUNG Trikotfarben: {h0} / {a0} passen nur bei {now:.0} % der sicher gelesenen Nummern zum Team, gemessen sind {h} / {a} ({new:.0} %).", "WARNING shirt colours: {h0} / {a0} match the team for only {now:.0} % of the clearly read numbers; measured are {h} / {a} ({new:.0} %).", "ATTENTION couleurs des maillots : {h0} / {a0} ne correspondent à l'équipe que pour {now:.0} % des numéros lus clairement ; mesurées : {h} / {a} ({new:.0} %).", "ATENCIÓN colores de camiseta: {h0} / {a0} coinciden con el equipo solo en el {now:.0} % de los dorsales leídos con claridad; medidos: {h} / {a} ({new:.0} %)."));
+    if fixed {
+        eprintln!("{}", trs!("Es wird mit den gemessenen Farben gerechnet (--keep-colors behält die eingestellten).", "The measured colours are used (--keep-colors keeps the ones set).", "Les couleurs mesurées sont utilisées (--keep-colors garde celles réglées).", "Se usan los colores medidos (--keep-colors mantiene los configurados)."));
+    } else {
+        eprintln!("{}", trs!("Farben im Projekt korrigieren und die Auswertung mit `replay` neu rechnen (ohne Video, Sekunden).", "Correct the colours in the project and compute the result again with `replay` (no video, seconds).", "Corriger les couleurs dans le projet et recalculer avec `replay` (sans vidéo, quelques secondes).", "Corrige los colores en el proyecto y vuelve a calcular con `replay` (sin vídeo, segundos)."));
+    }
 }
 
 /// Tracking, ball and situations from recorded detections: everything after the detector, without the video.
@@ -2676,6 +2946,103 @@ fn clean_plate(o: &Opts, input: &str, info: &video::VideoInfo, n: usize) -> vide
     video::median_plate(&frames, masks.as_deref())
 }
 
+/// `players <video> --dets d.jsonl --into result.jsonl --court … --teams … --roster-home … --roster-away …`:
+/// who is who on the minimap, for a finished result ([`reco_minimap::tools::players`]).
+fn cmd_players(o: &Opts, input: &str) {
+    let missing = |k: &str| fail::<&str>(tr!("{k} fehlt", "{k} is missing", "{k} manquant", "falta {k}"));
+    let dets = o.s("dets").unwrap_or_else(|| missing("--dets"));
+    let result = o.s("into").unwrap_or_else(|| missing("--into"));
+    let (cal, profile) = load_court(o.s("court").unwrap_or_else(|| missing("--court court.json")));
+    let head: serde_json::Value = std::fs::File::open(dets).ok().and_then(|f| std::io::BufRead::lines(std::io::BufReader::new(f)).next()?.ok()).and_then(|l| serde_json::from_str(&l).ok()).unwrap_or_default();
+    let info = open_info(o, input);
+    let teams = read_teams(o);
+    let squad = |k: &str, h: &str| o.s(k).or_else(|| head["config"][h].as_str()).map(parse_roster).unwrap_or_default();
+    let squads: Vec<(Team, u8)> = squad("roster-home", "roster_home").into_iter().map(|n| (Team::Home, n)).chain(squad("roster-away", "roster_away").into_iter().map(|n| (Team::Away, n))).collect();
+    let every = head["every"].as_u64().unwrap_or(1).max(1) as u32;
+    if settle_players(o, input, dets, result, &profile, &cal, &squads, (teams.home, teams.away), (&info, every, head["start"].as_f64().unwrap_or(0.0), None)) {
+        if let Some(p) = o.s("minimap") {
+            let theme = Theme { px_per_m: o.s("scale").and_then(|v| v.parse().ok()).unwrap_or_else(|| Renderer::default_px_per_m(&profile)), home: o.s("draw-home").and_then(parse_hex).unwrap_or(teams.home), away: o.s("draw-away").and_then(parse_hex).unwrap_or(teams.away), min_alpha: o.f("min-alpha", 0.8) as f32, show_numbers: true, show_referees: !o.has("hide-referees"), ..Theme::default() };
+            let codec = Codec::H264(o.s("vcodec").unwrap_or("auto").to_string());
+            redraw_minimaps(result, vec![(p, Renderer::with_profile(theme, profile.clone()), &codec)], info.fps, every);
+        }
+    } else {
+        std::process::exit(2);
+    }
+}
+
+/// Runs the assignment and says what came of it; `true` if the result was improved.
+#[allow(clippy::too_many_arguments)]
+fn settle_players(o: &Opts, input: &str, dets: &str, result: &str, profile: &SportProfile, cal: &CourtCalib, squads: &[(Team, u8)], shirts: ([u8; 3], [u8; 3]), (info, every, start, duration): (&VideoInfo, u32, f64, Option<f64>)) -> bool {
+    use reco_minimap::tools::players;
+    let Some(projector) = cal.projector() else { return false };
+    let t0 = Instant::now();
+    let job = players::Job { dets: std::path::Path::new(dets), result: std::path::Path::new(result), profile, projector: &projector, squads, shirts, threads: o.u("threads", 0), effort: o.f("effort", 1.0).clamp(0.01, 3.0) };
+    let mut cutter = |list: &[players::Want], put: &mut dyn FnMut(usize, &[u8]) -> Result<(), String>| -> Result<(), String> {
+        let mut reader = FrameReader::open(input, info, start, duration, every)?;
+        let (mut frame, mut k) = (0u32, 0usize);
+        while k < list.len() {
+            let Some(f) = reader.next() else { break };
+            let n = list[k..].partition_point(|w| w.frame <= frame);
+            for (i, w) in list[k..k + n].iter().enumerate() {
+                put(k + i, &players::cut(&f, w))?;
+            }
+            k += n;
+            frame += 1;
+        }
+        Ok(())
+    };
+    let mut ticker = progress::Throttle::new(std::time::Duration::from_millis(500));
+    let mut last = String::new();
+    let rep = players::run(&job, &mut cutter, &mut |p, m| {
+        ticker.report(Some(p), None, m);
+        if m != last {
+            last = m.to_string();
+            eprintln!("{m}");
+        }
+        !progress::stop_requested()
+    });
+    match rep {
+        Ok(r) => {
+            let right = 100.0 * r.right as f64 / r.answered.max(1) as f64;
+            if !r.line_ups {
+                eprintln!("{}", trs!("Ohne gelesene Spieluhr sind die Aufstellungen unbekannt: Jeder aus dem Kader kommt jederzeit in Frage.", "Without a game clock the line-ups are unknown: everybody in the squad is possible at any time.", "Sans horloge lue, les compositions sont inconnues : tout l'effectif est possible à tout moment.", "Sin reloj de juego leído, las alineaciones se desconocen: cualquiera de la plantilla es posible en todo momento."));
+            }
+            eprintln!("{}", tr!("Kontrolle an {} verdeckten Nummern-Lesungen: {} beantwortet, davon {right:.0} % richtig ({:.0} s)", "Check on {} hidden number readings: {} answered, {right:.0} % of them right ({:.0} s)", "Contrôle sur {} lectures de numéros masquées : {} réponses, dont {right:.0} % justes ({:.0} s)", "Control con {} lecturas de dorsales ocultas: {} respondidas, {right:.0} % correctas ({:.0} s)", r.asked, r.answered, t0.elapsed().as_secs_f64()));
+            if r.applied {
+                eprintln!("{}", tr!("Im laufenden Spiel tragen im Mittel {:.1} (Heim) und {:.1} (Gast) Spieler eine Nummer.", "During play {:.1} (home) and {:.1} (away) players carry a number on average.", "En jeu, {:.1} (domicile) et {:.1} (extérieur) joueurs portent un numéro en moyenne.", "Durante el juego llevan dorsal de media {:.1} (local) y {:.1} (visitante) jugadores.", r.shown[0], r.shown[1]));
+            } else {
+                eprintln!("{}", trs!("Das ist zu unsicher – das Ergebnis bleibt, wie es war.", "That is too uncertain – the result stays as it was.", "C'est trop incertain – le résultat reste inchangé.", "Es demasiado inseguro: el resultado queda como estaba."));
+            }
+            r.applied
+        }
+        Err(e) => {
+            eprintln!("{}", tr!("Spieler-Zuordnung übersprungen: {e}", "Player assignment skipped: {e}", "Attribution des joueurs ignorée : {e}", "Asignación de jugadores omitida: {e}"));
+            false
+        }
+    }
+}
+
+/// Minimap videos anew from a result.
+fn redraw_minimaps(result: &str, outs: Vec<(&str, Renderer, &Codec)>, fps: f64, steps: u32) {
+    if outs.is_empty() {
+        return;
+    }
+    let mut w: Vec<(Renderer, FrameWriter)> = outs
+        .into_iter()
+        .map(|(p, r, codec)| {
+            let (a, b) = r.size();
+            let f = FrameWriter::open(p, a, b, fps, true, codec).unwrap_or_else(|e| fail(e));
+            (r, f)
+        })
+        .collect();
+    let text = trs!("Minimap wird neu gezeichnet …", "Drawing the minimap again …", "La minimap est redessinée …", "Dibujando de nuevo el minimapa …");
+    let mut ticker = progress::Throttle::new(std::time::Duration::from_millis(500));
+    reco_minimap::tools::render_video::minimap(result, &mut w, steps, |p| ticker.report(Some(p), None, text)).unwrap_or_else(|e| fail(e));
+    for (_, f) in w {
+        f.finish().unwrap_or_else(|e| fail(e));
+    }
+}
+
 fn cmd_replay(o: &Opts, path: &str) {
     let text = std::fs::read_to_string(path).unwrap_or_else(|e| fail(format!("{path}: {e}")));
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
@@ -2696,7 +3063,14 @@ fn cmd_replay(o: &Opts, path: &str) {
     let (cal, profile) = load_court(o.s("court").unwrap_or_else(|| fail(trs!("--court court.json fehlt", "--court court.json is missing", "--court court.json manquant", "falta --court court.json"))));
     let projector = cal.projector().unwrap_or_else(|| fail(trs!("court.json: Homographie nicht lösbar", "court.json: the homography cannot be solved", "court.json : l'homographie ne peut pas être résolue", "court.json: no se puede resolver la homografía")));
     let teams = read_teams(o);
-    let (home, away) = (teams.home, teams.away);
+    let (mut home, mut away) = (teams.home, teams.away);
+    let squad = |k: &str, h: &str| o.s(k).or_else(|| head["config"][h].as_str()).map(parse_roster).unwrap_or_default();
+    if let Some(c) = shirt_check_file(&text, home, away, &squad("roster-home", "roster_home"), &squad("roster-away", "roster_away")) {
+        say_shirt_check(&c, home, away, !o.has("keep-colors"));
+        if c.wrong() && !o.has("keep-colors") {
+            (home, away) = (c.home, c.away);
+        }
+    }
     let mut mcfg = game_config(o, &profile, home, away);
     mcfg.referee_rgb = o.s("ref-color").and_then(parse_hex);
     teams.apply(&mut mcfg);
@@ -2708,6 +3082,8 @@ fn cmd_replay(o: &Opts, path: &str) {
     mcfg.keepers_away=away_roster.map(reco_minimap::jersey::parse_roster_keepers).unwrap_or_default();
 
     mcfg.tracker.spawn_conf=if low<high {high} else {0.0};
+    mcfg.keep_readings = !o.has("no-backfill");
+    let squads = squads_of(&mcfg);
     let mut scenes = o.has("scenes").then(|| { let mut d = SceneDetector::new(profile.clone()); d.direction = direction_opt(o); d });
     let mut mm = Minimap::new(mcfg, Box::new(projector));
     let mut jsonl = o.s("json").map(|p| std::io::BufWriter::new(std::fs::File::create(p).unwrap_or_else(|e| fail(format!("{p}: {e}")))));
@@ -2730,8 +3106,11 @@ fn cmd_replay(o: &Opts, path: &str) {
         dets.retain(|d| d.conf >= match d.class { Class::Ball => thr_ball, Class::Player => thr_player, Class::Referee => thr_ref });
         let state = mm.process(t, &dets);
         if let Some(records)=cached["ocr"].as_array() {
-            let (applied,rejected)=reco_minimap::tools::cache::apply(&mut mm,records,t);
+            let (applied,rejected)=reco_minimap::tools::cache::apply_by_box(&mut mm,records,t);
             replay_ocr.0+=applied; replay_ocr.1+=rejected;
+        }
+        if let Some(looks) = cached["look"].as_array() {
+            reco_minimap::tools::cache::apply_looks(&mut mm, looks, t);
         }
         log_events(&state.events);
         let sc = scenes.as_mut().map(|d| d.update(&state)).unwrap_or_default();
@@ -2753,7 +3132,7 @@ fn cmd_replay(o: &Opts, path: &str) {
         drop(j);
         if head["ocr"]["enabled"].as_bool()==Some(true) && !o.has("no-backfill") {
             if let Some(path)=o.s("json") {
-                reco_minimap::tools::backfill::backfill_file(std::path::Path::new(path), Some((profile.team_size, profile.field.length as f64, profile.field.width as f64))).unwrap_or_else(|e|fail(e));
+                settle_numbers(path, &mm, &squads, &profile).unwrap_or_else(|e|fail(e));
             }
         }
     }
@@ -2771,6 +3150,51 @@ fn cmd_replay(o: &Opts, path: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_eleven_is_found_on_its_slot_and_not_reported_twice_at_once() {
+        struct Flat;
+        impl reco_minimap::geom::Projector for Flat {
+            fn to_court(&self, u: f32, v: f32) -> Option<Vec2> {
+                Some(Vec2::new(u * 28.0, v * 15.0))
+            }
+        }
+        // a blue shirt with two white strokes at x = 1000, a plain one at x = 2000
+        let (w, h) = (3000usize, 1000usize);
+        let mut rgb: Vec<u8> = [40u8, 50, 120].into_iter().cycle().take(w * h * 3).collect();
+        for y in 390..420 {
+            for x in (993..998).chain(1003..1008) {
+                rgb[(y * w + x) * 3..][..3].fill(230);
+            }
+        }
+        let frame = Frame { w, h, rgb };
+        let det = |x: f32| {
+            let mut d = Det::new(Class::Player, 0.9, x / w as f32, 0.45, 100.0 / w as f32, 0.25);
+            d.color = Some([40, 50, 120]);
+            d
+        };
+        let mut cfg = Config::new([40, 50, 120], [200, 40, 40]);
+        cfg.roster_home = vec![4, 11];
+        cfg.roster_away = vec![3, 8];
+        let mut bars = Bars::new(&cfg);
+        assert!(bars.home && !bars.away);
+        let mut mm = Minimap::new(cfg, Box::new(Flat));
+        let mut t = 0.0;
+        for _ in 0..12 {
+            t += 0.1;
+            mm.process(t, &[det(1000.0), det(2000.0)]);
+        }
+        let f = bars.look(&mm, &frame, t, false);
+        assert_eq!(f.len(), 1);
+        let x = mm.tracker().tracks().iter().find(|q| q.id == f[0].0).and_then(|q| q.bbox).map(|b| b.cx * w as f32).unwrap();
+        assert!((x - 1000.0).abs() < 5.0, "{x}");
+        assert!(bars.look(&mm, &frame, t, false).is_empty(), "the same picture again");
+        for _ in 0..6 {
+            t += 0.1;
+            mm.process(t, &[det(1000.0), det(2000.0)]);
+        }
+        assert_eq!(bars.look(&mm, &frame, t, false).len(), 1);
+    }
 
     #[test]
     fn clock_times() {

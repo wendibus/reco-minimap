@@ -418,7 +418,8 @@ fn overlay_preview(dir: &Path, overlay: &Value, track: bool) -> Result<Vec<u8>, 
         let w = (f.h * 16 / 9).min(f.w) & !1;
         f = f.crop((f.w - w) / 2, 0, w, f.h);
     }
-    o.draw(&mut f, Some(super::overlay::Score { home: 43, away: 66, period: Some(3), clock: Some(321) }));
+    let shot = (proj["sport"].as_str().unwrap_or("basketball") == "basketball" && dir.join("scoreboard.json").to_str().and_then(|p| super::scoreboard::load(p).ok()).is_some_and(|c| c.shot_clock.is_some())).then_some(super::overlay::Shot::Left(14));
+    o.draw(&mut f, Some(super::overlay::Score { home: 43, away: 66, period: Some(3), clock: Some(321), shot }));
     f.jpeg(1600)
 }
 
@@ -436,6 +437,15 @@ fn stats_for(dir: &Path, file: &str, fixes: Option<&Value>) -> Result<Value, Str
     // the hand checks sent along (newest) or saved in the project
     let fixes = super::stats_players::parse_fixes(fixes.unwrap_or(&proj["score_fixes"]));
     let mut v = super::stats::report_full(&profile, &frames, project_direction(&proj["direction"]), &fixes);
+    // the official match report, when it lies in the project folder, knows better who scored
+    if profile.id == "basketball" && profile.goals.len() == 2 {
+        for name in ["report.json", "report.txt"] {
+            let Ok(txt) = std::fs::read_to_string(dir.join(name)) else { continue };
+            let rep = super::match_report::Report::parse(&txt).map_err(|e| format!("{name}: {e}"))?;
+            super::match_report::apply(&mut v, &rep, &frames, [profile.goals[0], profile.goals[1]]);
+            break;
+        }
+    }
     if confirmed {
         if let Some(q) = v.get_mut("board_quality").and_then(Value::as_object_mut) {
             q.insert("confirmed".into(), json!(true));
@@ -748,6 +758,10 @@ fn build_args(kind: &str, dir: &Path, p: &Value) -> Result<Vec<String>, String> 
                 if o["evidence"].as_bool() == Some(true) {
                     paths.push(("--dets", out(".dets.jsonl")));
                     paths.push(("--metrics", out(".metrics.json")));
+                }
+                // who is who over the whole game: needs the numbers, both squads and the result
+                if o["players"].as_bool() == Some(true) && o["json"].as_bool() == Some(true) && nm["enabled"].as_bool() == Some(true) && !get_s(nm, "roster_home").is_empty() && !get_s(nm, "roster_away").is_empty() {
+                    pushs(&mut a, &["--players"]);
                 }
                 // what a live ticker would have reported for this video
                 if o["ticker"].as_bool() == Some(true) {
@@ -1459,6 +1473,14 @@ mod tests {
         assert_eq!(pair(&f, "--lens").as_deref(), Some("panorama"));
         let old = build_args("calibrate", Path::new("/x"), &json!({"video": "/v.mp4", "sport": "basketball", "time": 5, "lang": "de", "fisheye": true})).unwrap();
         assert_eq!(pair(&old, "--lens").as_deref(), Some("fisheye"));
+    }
+
+    #[test]
+    fn the_player_assignment_is_asked_for_only_with_numbers_and_both_squads() {
+        let p = |home: &str, on: bool| json!({"model_dir":"/main","video":"/video.mp4","ep":"cpu","every":1,"name":"trial","outputs":{"json":true,"players":true},"numbers":{"enabled":on,"roster_home":home,"roster_away":"3, 8"}});
+        let has = |v: &Value| build_args("run", Path::new("/project"), v).unwrap().iter().any(|a| a == "--players");
+        assert!(has(&p("4, 6", true)));
+        assert!(!has(&p("", true)) && !has(&p("4, 6", false)));
     }
 
     #[test]

@@ -25,6 +25,10 @@ reco-minimap – minimap (court, players, referees, ball) from a Reco panorama
                          without the video: seconds instead of minutes, e.g. to compare --thr-player or colours
                          number readings stored with --numbers are applied too (also with another squad);
                          the recording's thresholds and squads apply unless given otherwise
+  reco-minimap players   <video> --dets <detections.jsonl> --into <result.jsonl> --court court.json --teams teams.json [--roster-home … --roster-away …] [--minimap out.mp4]
+                         who is who? Combines line-up, number/looks (learnt from this game only, no face recognition) and
+                         ways over the whole game and writes the numbers into the result. Checks itself on hidden readings;
+                         too uncertain = the result stays as it was. Also directly: run … --json --numbers --players
   reco-minimap stats     <states.jsonl>            report with numbers about a run (slots, jumps, ball)
   reco-minimap ticker    <states.jsonl> [--out f] [--export folder]   the live ticker this result would have produced (liveticker.json + summary); also: run/live --ticker-json <file>
   reco-minimap scoreboard-calibrate <video> [--time 60] [--out scoreboard.json] [--no-open]   locate the scoreboard in the panorama (basketball)

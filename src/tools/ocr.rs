@@ -199,6 +199,182 @@ pub fn read_best(reader: &mut NumberReader, torso: &Crop, thorough: bool) -> Res
     Ok(best.1)
 }
 
+/// How sure an "11" found by [`two_bars`] counts.
+const BARS_CONF: f32 = 0.97;
+
+/// The reading of an "11" in the form of the recognition model's output.
+pub fn eleven() -> Reading {
+    let mut probs = vec![(1.0 - BARS_CONF) / 10.0; 3 * DIGIT_CLASSES];
+    for (step, class) in [2usize, 0, 2].into_iter().enumerate() {
+        probs[step * DIGIT_CLASSES + class] = BARS_CONF;
+    }
+    Reading { probs, steps: 3 }
+}
+
+/// One upright stroke of a number: top, bottom, width, slope (x per y), centre.
+struct Bar {
+    y0: f32,
+    y1: f32,
+    w: f32,
+    slope: f32,
+    x: f32,
+}
+
+/// An "11" on a torso crop ([`torso_rect`]): two upright strokes of the same height and width, close
+/// together, and nothing else beside them. The recognition model takes them for no text at all, so
+/// a player with this number would never be read. Returns how clear it is (0..1).
+/// Needs players of about 120 px.
+pub fn two_bars(crop: &Crop) -> Option<f32> {
+    // both polarities: numbers are lighter or darker than the shirt
+    bars_of(crop, 1.0).or_else(|| bars_of(crop, -1.0))
+}
+
+fn bars_of(crop: &Crop, sign: f32) -> Option<f32> {
+    const H: usize = 80; // working height
+    if crop.h < 48 || crop.w < 12 || crop.rgb.len() != crop.w * crop.h * 3 {
+        return None;
+    }
+    // how far a pixel is from the shirt colour, on the lighter (darker) side of it
+    let step = ((crop.w * crop.h) / 4000).max(1);
+    let mut med = [0f32; 3];
+    for (c, m) in med.iter_mut().enumerate() {
+        let mut v: Vec<u8> = (0..crop.w * crop.h).step_by(step).map(|i| crop.rgb[i * 3 + c]).collect();
+        let k = v.len() / 2;
+        *m = *v.select_nth_unstable(k).1 as f32;
+    }
+    let base: f32 = med.iter().sum();
+    let ink: Vec<f32> = crop
+        .rgb
+        .chunks_exact(3)
+        .map(|p| {
+            let light = (p.iter().map(|v| *v as f32).sum::<f32>() - base) * sign;
+            if light <= 0.0 { 0.0 } else { p.iter().zip(&med).map(|(v, m)| (*v as f32 - m).powi(2)).sum::<f32>().sqrt() / 3.0 }
+        })
+        .collect();
+    // same size for near and far players
+    let k = crop.h as f32 / H as f32;
+    let w = ((crop.w as f32 / k).round() as usize).clamp(12, 120);
+    let mut v = vec![0f32; w * H];
+    let n = (k.ceil() as usize).max(1); // samples per pixel: area mean when shrinking
+    for y in 0..H {
+        for x in 0..w {
+            let mut s = 0.0;
+            for j in 0..n {
+                for i in 0..n {
+                    let fx = ((x as f32 + (i as f32 + 0.5) / n as f32) * crop.w as f32 / w as f32 - 0.5).clamp(0.0, crop.w as f32 - 1.0);
+                    let fy = ((y as f32 + (j as f32 + 0.5) / n as f32) * k - 0.5).clamp(0.0, crop.h as f32 - 1.0);
+                    let (x0, y0) = (fx as usize, fy as usize);
+                    let (x1, y1) = ((x0 + 1).min(crop.w - 1), (y0 + 1).min(crop.h - 1));
+                    let (a, b) = (fx - x0 as f32, fy - y0 as f32);
+                    let q = |x: usize, y: usize| ink[y * crop.w + x];
+                    s += (q(x0, y0) * (1.0 - a) + q(x1, y0) * a) * (1.0 - b) + (q(x0, y1) * (1.0 - a) + q(x1, y1) * a) * b;
+                }
+            }
+            v[y * w + x] = s / (n * n) as f32;
+        }
+    }
+    // the part of the back that carries the number
+    let (ya, yb) = (14usize, 72usize);
+    let (xa, xb) = (w * 3 / 25, w - w * 3 / 25);
+    let (rw, rh) = (xb - xa, yb - ya);
+    let r: Vec<f32> = (ya..yb).flat_map(|y| v[y * w + xa..y * w + xb].to_vec()).collect();
+    let mut q = r.clone();
+    let at = (q.len() - 1) * 99 / 100;
+    let top = *q.select_nth_unstable_by(at, |a, b| a.total_cmp(b)).1;
+    if top < 18.0 {
+        return None;
+    }
+    // connected ink
+    let mut label = vec![0u32; rw * rh];
+    let mut bars: Vec<Bar> = Vec::new();
+    let mut next = 0;
+    for start in 0..rw * rh {
+        if label[start] != 0 || r[start] <= 0.5 * top {
+            continue;
+        }
+        next += 1;
+        label[start] = next;
+        let (mut stack, mut px) = (vec![start], Vec::new());
+        while let Some(i) = stack.pop() {
+            px.push(i);
+            let (x, y) = (i % rw, i / rw);
+            let mut go = |j: usize| {
+                if label[j] == 0 && r[j] > 0.5 * top {
+                    label[j] = next;
+                    stack.push(j);
+                }
+            };
+            if x > 0 { go(i - 1) }
+            if x + 1 < rw { go(i + 1) }
+            if y > 0 { go(i - rw) }
+            if y + 1 < rh { go(i + rw) }
+        }
+        bars.extend(bar(&px, rw));
+    }
+    let mut best: Option<f32> = None;
+    for a in &bars {
+        for b in bars.iter().filter(|b| b.x > a.x) {
+            let (d, bw, h) = (b.x - a.x, (a.w + b.w) / 2.0, (a.y1 - a.y0 + b.y1 - b.y0) / 2.0 + 1.0);
+            let apart = d >= 1.25 * bw && d <= 2.9 * bw + 1.0 && d <= 0.62 * h;
+            let alike = (a.y0 - b.y0).abs() <= 0.16 * h + 1.0 && (a.y1 - b.y1).abs() <= 0.16 * h + 1.0 && (a.slope - b.slope).abs() <= 0.16 && a.w.max(b.w) <= 1.6 * a.w.min(b.w);
+            if !apart || !alike {
+                continue;
+            }
+            // nothing else at the height of the digits: no 13, 14, 110
+            let (y0, y1) = (a.y0.min(b.y0) as usize, a.y1.max(b.y1) as usize + 1);
+            let (l, u) = (a.x - bw / 2.0 - 1.5, b.x + bw / 2.0 + 1.5);
+            let (lo, hi) = ((l - 0.8 * h).max(0.0) as usize, ((u + 0.8 * h) as usize).min(rw));
+            let mut other = 0usize;
+            for y in y0 + 2..y1.saturating_sub(2) {
+                let sh = a.slope * (y as f32 - y0 as f32 - (y1 - y0) as f32 / 2.0);
+                let (from, to) = ((l + sh - 0.5).max(0.0) as usize, (u + sh + 0.5).max(0.0) as usize + 2);
+                other += (lo..hi).filter(|x| !(from..to).contains(x) && r[y * rw + x] > 0.38 * top).count();
+            }
+            let g = (1.0 - 2.5 * other as f32 / (2.0 * bw * h)).max(0.0) * (h / 14.0).min(1.0) * (top / 40.0).min(1.0);
+            if g > 0.3 && best.is_none_or(|b| g > b) {
+                best = Some(g);
+            }
+        }
+    }
+    best
+}
+
+/// Is a patch of connected ink a straight upright stroke of even width?
+fn bar(px: &[usize], rw: usize) -> Option<Bar> {
+    if px.len() < 12 {
+        return None;
+    }
+    let y0 = px.iter().map(|i| i / rw).min()?;
+    let y1 = px.iter().map(|i| i / rw).max()?;
+    let h = (y1 - y0 + 1) as f32;
+    let w = px.len() as f32 / h;
+    if !(11.0..=34.0).contains(&h) || w > 6.5 || h / w < 2.6 {
+        return None;
+    }
+    let n = px.len() as f32;
+    let (mx, my) = (px.iter().map(|i| (i % rw) as f32).sum::<f32>() / n, px.iter().map(|i| (i / rw) as f32).sum::<f32>() / n);
+    let (mut sxy, mut syy) = (0.0, 0.0);
+    for i in px {
+        let (x, y) = ((i % rw) as f32 - mx, (i / rw) as f32 - my);
+        sxy += x * y;
+        syy += y * y;
+    }
+    let slope = sxy / syy.max(1e-6);
+    let off = |i: &usize| (i % rw) as f32 - mx - slope * ((i / rw) as f32 - my);
+    let spread = (px.iter().map(|i| off(i).powi(2)).sum::<f32>() / n).sqrt();
+    if slope.abs() >= 0.35 || spread >= 0.36 * w + 0.35 {
+        return None;
+    }
+    let mut rows = vec![(0f32, 0f32); y1 - y0 + 1];
+    for i in px {
+        let q = &mut rows[i / rw - y0];
+        q.0 += 1.0;
+        q.1 += off(i);
+    }
+    let even = rows[1..rows.len() - 1].iter().all(|q| q.0 > 0.0 && q.0 <= 1.45 * w + 1.0 && (q.1 / q.0).abs() <= 0.28 * w + 0.45);
+    even.then(|| Bar { y0: y0 as f32, y1: y1 as f32, w, slope, x: mx + slope * ((y0 + y1) as f32 / 2.0 - my) })
+}
+
 /// Download the recognition model (Apache-2.0, from the `rapidocr-onnxruntime` wheel on PyPI) with curl; the wheel is unpacked in Rust (no unzip needed, works on Windows).
 pub fn fetch_model(dest: &Path) -> Result<PathBuf, String> {
     let dir = dest.parent().ok_or(trs!("Zielordner", "target folder", "dossier cible", "carpeta de destino"))?;
@@ -257,4 +433,53 @@ pub fn crop_quality(crop: &Crop) -> f32 {
     }
     let contrast=(sum2/count-(sum/count).powi(2)).max(0.0).sqrt();
     if contrast<0.01 {0.0} else {(contrast+edges/count)*crop.h.min(128) as f32}
+}
+
+#[cfg(test)]
+mod bars_tests {
+    use super::*;
+
+    /// A torso with upright strokes (x, width) from row 40 to 66 of 109, slanted by `slope`.
+    fn torso(strokes: &[(f32, f32)], slope: f32, shirt: [u8; 3], ink: [u8; 3], extra: &[(usize, usize, usize, usize)]) -> Crop {
+        let (w, h) = (90usize, 109usize);
+        let mut rgb: Vec<u8> = shirt.iter().copied().cycle().take(w * h * 3).collect();
+        for y in 0..h {
+            for x in 0..w {
+                let xx = x as f32 - slope * (y as f32 - 53.0);
+                let on = (40..67).contains(&y) && strokes.iter().any(|s| (xx - s.0).abs() <= s.1 / 2.0);
+                if on || extra.iter().any(|e| (e.0..e.2).contains(&x) && (e.1..e.3).contains(&y)) {
+                    rgb[(y * w + x) * 3..][..3].copy_from_slice(&ink);
+                }
+            }
+        }
+        Crop { w, h, rgb }
+    }
+    const BLUE: [u8; 3] = [40, 50, 120];
+    const WHITE: [u8; 3] = [230, 230, 235];
+
+    #[test]
+    fn two_strokes_are_an_eleven_one_or_three_are_not() {
+        assert!(two_bars(&torso(&[(40.0, 5.0), (49.0, 5.0)], 0.0, BLUE, WHITE, &[])).is_some());
+        assert!(two_bars(&torso(&[(40.0, 5.0), (49.0, 5.0)], 0.15, BLUE, WHITE, &[])).is_some());
+        assert!(two_bars(&torso(&[(40.0, 5.0), (49.0, 5.0)], 0.0, WHITE, BLUE, &[])).is_some());
+        assert!(two_bars(&torso(&[(44.0, 5.0)], 0.0, BLUE, WHITE, &[])).is_none());
+        assert!(two_bars(&torso(&[(36.0, 5.0), (45.0, 5.0), (54.0, 5.0)], 0.0, BLUE, WHITE, &[])).is_none());
+        assert!(two_bars(&torso(&[(25.0, 5.0), (60.0, 5.0)], 0.0, BLUE, WHITE, &[])).is_none(), "too far apart");
+        assert!(two_bars(&torso(&[], 0.0, BLUE, WHITE, &[])).is_none());
+    }
+
+    #[test]
+    fn a_fourteen_or_a_seventeen_is_no_eleven() {
+        // the 4: upright stroke with a cross bar and an arm
+        assert!(two_bars(&torso(&[(38.0, 5.0), (54.0, 4.0)], 0.0, BLUE, WHITE, &[(44, 56, 59, 60), (44, 44, 48, 60)])).is_none());
+        // the 7: a bar on top
+        assert!(two_bars(&torso(&[(38.0, 5.0), (52.0, 5.0)], 0.0, BLUE, WHITE, &[(43, 40, 55, 45)])).is_none());
+    }
+
+    #[test]
+    fn it_reads_as_eleven() {
+        let r = eleven();
+        let (s, c) = crate::jersey::ctc_read(&r.probs, r.steps);
+        assert!(s == "11" && c > 0.9, "{s} {c}");
+    }
 }

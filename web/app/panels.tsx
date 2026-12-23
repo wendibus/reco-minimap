@@ -232,7 +232,7 @@ export function RunPanel() {
       const s = list[i];
       log(T('run.queue', { i: i + 1, n: list.length, name: s.name }));
       // the autotrack video is made from the result afterwards: it needs the .jsonl
-      const outputs = r.outputs.track ? { ...r.outputs, json: true } : r.outputs;
+      const outputs = r.outputs.track || r.outputs.players ? { ...r.outputs, json: true } : r.outputs;
       const st = await runJob('run', { ...common(), name: s.name, start: s.start, duration: s.duration, every: r.every, scoreboard: r.scoreboard !== false, adaptive: r.adaptive === true, distant: r.distant === true, outputs, audio: r.audio === true, ticker_names: project.live?.ticker_names, home_name: project.live?.home_name, away_name: project.live?.away_name, alpha_bg: r.alpha_bg, min_alpha: r.min_alpha, draw_home: c.draw_home, draw_away: c.draw_away, ref_color: c.ref_color }, { index: i + 1, count: list.length, label: s.name });
       if (st !== 'done') break;
       if (r.outputs.track) {
@@ -260,6 +260,7 @@ export function RunPanel() {
       <Check k="run.outputs.minimap" label={T('run.out_minimap')} /><Check k="run.outputs.alpha" label={T('run.out_alpha')} /><Check k="run.outputs.pip" label={T('run.out_pip')} />{r.outputs.pip && <Check k="run.audio" label={t.videos.runAudio} />}<Check k="run.outputs.track" label={t.videos.runTrack} hint={t.videos.runTrackHint} /><Check k="run.outputs.json" label={T('run.out_json')} /><Check k="run.outputs.evidence" label={T('run.out_evidence')} />
       <Check k="run.outputs.ticker" label={t.tickerSim.runOption} /><p className="mm-hint">{t.tickerSim.runHint}</p>
       <p className="mm-hint">{T('run.out_evidence_hint')}</p>
+      <Check k="run.outputs.players" label={T('run.players')} /><p className="mm-hint">{T('run.players_hint')}</p>
       <Check k="run.scenes" label={T('run.scenes')} /><p className="mm-hint">{T('run.scenes_hint')}</p>
       {files.scoreboard && <><Check k="run.scoreboard" label={T('sb.use')} /><p className="mm-hint">{T('sb.use_hint')}</p></>}
       <div className="mm-grid3"><Num k="run.every" label={T('run.every')} min={1} /><Num k="run.alpha_bg" label={T('run.alpha_bg')} step={0.1} /><Num k="run.min_alpha" label={T('run.min_alpha')} step={0.1} /></div>

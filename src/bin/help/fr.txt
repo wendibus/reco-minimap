@@ -25,6 +25,10 @@ reco-minimap – minimap (terrain, joueurs, arbitres, ballon) à partir d'un pan
                          situations, sans la vidéo : des secondes au lieu de minutes, p. ex. pour comparer --thr-player ou les couleurs
                          les lectures de numéros enregistrées avec --numbers sont reprises (aussi avec un autre effectif) ;
                          les seuils et effectifs de l'enregistrement s'appliquent sauf indication contraire
+  reco-minimap players   <vidéo> --dets <détections.jsonl> --into <résultat.jsonl> --court court.json --teams teams.json [--roster-home … --roster-away …] [--minimap out.mp4]
+                         qui est qui ? Combine composition, numéro/apparence (appris de ce match seulement, sans reconnaissance
+                         faciale) et trajets sur tout le match et inscrit les numéros dans le résultat. Se contrôle sur des
+                         lectures masquées ; trop incertain = résultat inchangé. Aussi directement : run … --json --numbers --players
   reco-minimap stats     <states.jsonl>            rapport chiffré d'un traitement (places, sauts, ballon)
   reco-minimap ticker    <states.jsonl> [--out f] [--export dossier]  le fil en direct qu'aurait donné ce résultat (liveticker.json + résumé) ; aussi : run/live --ticker-json <fichier>
   reco-minimap scoreboard-calibrate <vidéo> [--time 60] [--out scoreboard.json] [--no-open]   repérer le tableau d'affichage dans le panorama (basket)

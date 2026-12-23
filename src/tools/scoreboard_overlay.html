@@ -7,7 +7,7 @@
 html,body{margin:0;height:100%;background:transparent;overflow:hidden;font-family:Arial,"Helvetica Neue",Helvetica,sans-serif;font-weight:700}
 body.floor{background:#5b6470}
 #sb,#wm{position:fixed;--u:calc(min(100vh,56.25vw)/1080)}
-#sb{display:none;color:var(--fg);--op:.85}
+#sb{display:none;width:max-content;white-space:nowrap;color:var(--fg);--op:.85}
 .box{background:color-mix(in srgb,var(--bg) calc(var(--op)*100%),transparent)}
 .num{font-variant-numeric:tabular-nums}
 /* classic */
@@ -40,6 +40,20 @@ body.floor{background:#5b6470}
 .minimal .line{display:flex;gap:calc(10*var(--u));font-size:calc(38*var(--u))}
 .minimal .line span[data-ul]{border-bottom:calc(4*var(--u)) solid}
 .minimal .info{font-size:calc(20*var(--u));opacity:.9;margin-top:calc(4*var(--u))}
+/* shot clock: a field of fixed size, amber, red in the last five seconds, empty while dark */
+.shot{display:grid;place-items:center;flex:none;color:#ffb830;background:rgba(0,0,0,.45);font-variant-numeric:tabular-nums}
+.shot.low{background:#d62828;color:#fff}.shot.to{color:#ebeef2}
+.shot.to b{font-size:.82em}
+.light .shot:not(.low){background:#181c22}
+.classic .info.two{height:calc(40*var(--u));display:flex;align-items:center}
+.classic .info.two>span:first-child{flex:1;text-align:center;padding:0 calc(10*var(--u));min-width:calc(92*var(--u))}
+.classic .shot{width:calc(69*var(--u));height:calc(30*var(--u));margin-right:calc(5*var(--u));border-radius:calc(5*var(--u));font-size:calc(26*var(--u))}
+.bar .shot{width:calc(58*var(--u));font-size:calc(30*var(--u))}
+.compact .shot{width:calc(40*var(--u));height:calc(26*var(--u));border-radius:calc(13*var(--u));font-size:calc(20*var(--u));margin-right:calc(-8*var(--u))}
+.big .mid{display:grid;justify-items:center;gap:calc(8*var(--u));min-width:calc(74*var(--u))}
+.big .shot{width:calc(68*var(--u));height:calc(48*var(--u));border-radius:calc(7*var(--u));font-size:calc(36*var(--u))}
+.minimal .shot,.light .minimal .shot:not(.low){display:inline-block;background:none;font-size:1.2em;min-width:1.2em;margin-left:calc(14*var(--u));text-align:left}
+.minimal .shot.low{color:#ff5248}
 #wm{display:none;color:#fff;font-size:calc(34*var(--u));text-shadow:calc(2*var(--u)) calc(2*var(--u)) calc(2*var(--u)) rgba(0,0,0,.6)}
 </style></head>
 <body><div id="sb"></div><div id="wm"></div>
@@ -79,15 +93,19 @@ function render() {
   const col = [visible(sb.home_color || cfg.home, bg), visible(sb.away_color || cfg.away, bg)];
   const name = [sb.home || 'HOME', sb.away || 'AWAY'], sc = [score.home ?? 0, score.away ?? 0];
   const info = [sb.period !== false && score.period != null ? String(sb.period_fmt || 'Q{n}').replace('{n}', score.period) : '', sb.clock !== false ? clock(score.clock) : ''].filter(Boolean).join(' ');
+  // the shot clock only when the game has one (null: its display is dark)
+  const has = sb.shot_clock !== false && 'shot_clock' in score, v = score.shot_clock, to = score.time_out === true;
+  const shot = has ? `<span class="shot${v == null ? '' : to ? ' to' : v <= 5 ? ' low' : ''}">${v == null ? '' : to ? `<b>:${String(v).padStart(2, '0')}</b>` : v}</span>` : '';
+  el.classList.toggle('light', lum(bg) > 150);
   el.style.setProperty('--bg', bg); el.style.setProperty('--fg', fg); el.style.setProperty('--op', sb.opacity ?? 0.85);
   el.style.setProperty('--u', `calc(min(100vh,56.25vw)/1080*${sb.scale || 1})`);
   const p = sb.preset || 'classic';
   let h = '';
-  if (p === 'classic') h = `<div class="classic box">${[0, 1].map(i => `<div class="row"><div class="stripe" style="background:${col[i]}"></div><div class="name">${esc(name[i])}</div><div class="score num">${sc[i]}</div></div>`).join('')}${info ? `<div class="info">${esc(info)}</div>` : ''}</div>`;
-  else if (p === 'bar') h = `<div class="bar box"><div class="stripe" style="background:${col[0]}"></div><div class="name">${esc(name[0])}</div><div class="score num" style="background:${col[0]};color:${on(col[0])}">${sc[0]}</div><div class="info">${esc(info)}</div><div class="score num" style="background:${col[1]};color:${on(col[1])}">${sc[1]}</div><div class="name">${esc(name[1])}</div><div class="stripe" style="background:${col[1]}"></div></div>`;
-  else if (p === 'compact') h = `<div class="compact box"><span class="dot" style="background:${col[0]}"></span><span>${esc(name[0])}</span><span class="num">${sc[0]}</span><span class="sep">–</span><span class="num">${sc[1]}</span><span>${esc(name[1])}</span><span class="dot" style="background:${col[1]}"></span>${info ? `<span class="info">${esc(info)}</span>` : ''}</div>`;
-  else if (p === 'big') h = `<div class="big box">${[0, 1].map(i => `<div class="team" style="order:${i * 2}"><div class="score num">${sc[i]}</div><div class="bar2" style="background:${col[i]}"></div><div class="name">${esc(name[i])}</div></div>`).join('')}<div class="info" style="order:1">${esc(info || ':')}</div></div>`;
-  else h = `<div class="minimal"><div class="line"><span data-ul style="border-color:${col[0]}">${esc(name[0])}</span><span class="num">${sc[0]}</span><span>:</span><span class="num">${sc[1]}</span><span data-ul style="border-color:${col[1]}">${esc(name[1])}</span></div>${info ? `<div class="info">${esc(info)}</div>` : ''}</div>`;
+  if (p === 'classic') h = `<div class="classic box">${[0, 1].map(i => `<div class="row"><div class="stripe" style="background:${col[i]}"></div><div class="name">${esc(name[i])}</div><div class="score num">${sc[i]}</div></div>`).join('')}${shot ? `<div class="info two"><span>${esc(info)}</span>${shot}</div>` : info ? `<div class="info">${esc(info)}</div>` : ''}</div>`;
+  else if (p === 'bar') h = `<div class="bar box"><div class="stripe" style="background:${col[0]}"></div><div class="name">${esc(name[0])}</div><div class="score num" style="background:${col[0]};color:${on(col[0])}">${sc[0]}</div><div class="info">${esc(info)}</div>${shot}<div class="score num" style="background:${col[1]};color:${on(col[1])}">${sc[1]}</div><div class="name">${esc(name[1])}</div><div class="stripe" style="background:${col[1]}"></div></div>`;
+  else if (p === 'compact') h = `<div class="compact box"><span class="dot" style="background:${col[0]}"></span><span>${esc(name[0])}</span><span class="num">${sc[0]}</span><span class="sep">–</span><span class="num">${sc[1]}</span><span>${esc(name[1])}</span><span class="dot" style="background:${col[1]}"></span>${info ? `<span class="info">${esc(info)}</span>` : ''}${shot}</div>`;
+  else if (p === 'big') h = `<div class="big box">${[0, 1].map(i => `<div class="team" style="order:${i * 2}"><div class="score num">${sc[i]}</div><div class="bar2" style="background:${col[i]}"></div><div class="name">${esc(name[i])}</div></div>`).join('')}<div class="mid" style="order:1"><div class="info">${esc(info || (shot ? '' : ':'))}</div>${shot}</div></div>`;
+  else h = `<div class="minimal"><div class="line"><span data-ul style="border-color:${col[0]}">${esc(name[0])}</span><span class="num">${sc[0]}</span><span>:</span><span class="num">${sc[1]}</span><span data-ul style="border-color:${col[1]}">${esc(name[1])}</span></div>${info || shot ? `<div class="info">${esc(info)}${shot}</div>` : ''}</div>`;
   el.innerHTML = h; el.style.display = 'block';
   place(el, sb.anchor || 'tl', `calc(28*var(--u))`);
 }

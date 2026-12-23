@@ -16,10 +16,17 @@ pub mod direction;
 pub mod geom;
 pub mod identity;
 pub mod jersey;
+pub mod lineups;
 #[cfg(feature = "tools")]
 pub mod live_score;
+pub mod look;
 pub mod lens;
+#[cfg(feature = "tools")]
+pub mod net;
+#[cfg(feature = "tools")]
+pub mod persons;
 pub mod render;
+pub mod resolve;
 pub mod scenes;
 pub mod scheduler;
 pub mod scoreboard;
@@ -164,11 +171,14 @@ pub struct Config {
     /// be one of these and the outfield players cannot.
     pub keepers_home: Vec<u8>,
     pub keepers_away: Vec<u8>,
-    /// Evidence needed to confirm a number, and the lead over the runner-up.
+    /// Evidence needed to confirm a number, and the lead over the runner-up (about two clear readings;
+    /// twice as much without a squad list, where any number is possible).
     pub num_min_score: f32,
     pub num_min_lead: f32,
     /// Evidence decay per processed frame (a stale reading fades; the confirmed number stays until replaced).
     pub vote_decay: f32,
+    /// Keep every number reading for the resolution of the whole game afterwards ([`resolve`]).
+    pub keep_readings: bool,
     /// A slot that was lost and is re-taken counts as a possible substitution only if the player
     /// was last tracked within `sub_leave_m` of a sideline (the long sides, where the benches are),
     /// was gone for at least `sub_min_gone` seconds, and someone appears within `sub_near_edge_m`
@@ -183,6 +193,8 @@ pub struct Config {
     pub referee_from_color: bool,
     /// Referee shirt colour if known (enables nearest-colour matching: also works for black vs. a dark-navy team).
     pub referee_rgb: Option<[u8; 3]>,
+    /// Lab difference below which a shirt colour is left undecided between the teams.
+    pub team_margin: f32,
     /// Ball candidates farther than this (m) outside the court are ignored.
     pub ball_margin: f32,
     /// A player standing outside the lines for longer than this (s) is left out of the output
@@ -219,7 +231,7 @@ impl Config {
         ball.field = p.field;
         ball.possession = rules.possession;
         Self {
-            field: p.field, home_rgb, away_rgb, home_gk_rgb: None, away_gk_rgb: None, keepers_enabled: sport::has_keepers(&p.id), tracker, ball, roster: Vec::new(), roster_home: Vec::new(), roster_away: Vec::new(), keepers_home: Vec::new(), keepers_away: Vec::new(), num_min_score: 3.0, num_min_lead: 1.5, vote_decay: 0.985, sub_near_edge_m: 2.0, sub_leave_m: 1.5, sub_min_gone: 3.0, sub_cooldown: 20.0, referee_from_color: true, referee_rgb: None, ball_margin: 3.0, off_court_s: 8.0, ball_init_conf: 0.40, ball_reacquire_conf: 0.50, ball_max_speed: p.ball_max_speed }
+            field: p.field, home_rgb, away_rgb, home_gk_rgb: None, away_gk_rgb: None, keepers_enabled: sport::has_keepers(&p.id), tracker, ball, roster: Vec::new(), roster_home: Vec::new(), roster_away: Vec::new(), keepers_home: Vec::new(), keepers_away: Vec::new(), num_min_score: 1.4, num_min_lead: 0.7, vote_decay: 0.985, keep_readings: false, sub_near_edge_m: 2.0, sub_leave_m: 1.5, sub_min_gone: 3.0, sub_cooldown: 20.0, referee_from_color: true, referee_rgb: None, team_margin: 3.0, ball_margin: 3.0, off_court_s: 8.0, ball_init_conf: 0.40, ball_reacquire_conf: 0.50, ball_max_speed: p.ball_max_speed }
     }
 }
 
@@ -239,6 +251,10 @@ pub struct Minimap {
     lineup: identity::Lineup,
     /// Since when a player track stands outside the lines (bench, table, coaches).
     outside: std::collections::HashMap<(u32, u32), f64>,
+    /// Every number reading with its evidence over both squads, for [`resolve`] (video only: see `keep_readings`).
+    readings: Vec<resolve::Reading>,
+    looks: Vec<look::Seen>,
+    now: f64,
 }
 
 impl Minimap {
@@ -250,9 +266,10 @@ impl Minimap {
         if cfg.keepers_enabled && (cfg.home_gk_rgb.is_some() || cfg.away_gk_rgb.is_some()) {
             classifier = classifier.with_keepers(cfg.home_gk_rgb, cfg.away_gk_rgb);
         }
+        classifier.min_margin = cfg.team_margin;
         let tracker = Tracker::new(cfg.tracker.clone());
         let ball = BallTracker::new(cfg.ball.clone());
-        Self { cfg, projector, classifier, tracker, ball, last: None, events_log: Vec::new(), retakes: Vec::new(), sub_raised: Vec::new(), lineup: identity::Lineup::default(), outside: Default::default() }
+        Self { cfg, projector, classifier, tracker, ball, last: None, events_log: Vec::new(), retakes: Vec::new(), sub_raised: Vec::new(), lineup: identity::Lineup::default(), outside: Default::default(), readings: Vec::new(), looks: Vec::new(), now: 0.0 }
     }
 
     pub fn tracker(&self) -> &Tracker {
@@ -264,6 +281,7 @@ impl Minimap {
 
     /// Feed one frame of panorama detections (already NMS-merged across tiles).
     pub fn process(&mut self, t: f64, dets: &[Det]) -> FrameState {
+        self.now = t;
         let mut obs: Vec<Obs> = Vec::new();
         let mut balls: Vec<(&Det, geom::Vec2)> = Vec::new();
         for d in dets {
@@ -432,6 +450,7 @@ impl Minimap {
                 self.sub_raised.push((id, t));
             }
         }
+        let sub_min = self.cfg.tracker.sub_min_score;
         let (decay, min_s, min_l) = (self.cfg.vote_decay, self.cfg.num_min_score, self.cfg.num_min_lead);
         let mut rosters: std::collections::HashMap<(Team, bool), Vec<u8>> = Default::default();
         for tm in [Team::Home, Team::Away] {
@@ -442,27 +461,26 @@ impl Minimap {
         for tr in self.tracker.tracks_mut().iter_mut().filter(|x| !x.referee) {
             tr.jersey.decay(decay);
             let roster = rosters.get(&(tr.team, tr.is_keeper())).map(|r| r.as_slice()).unwrap_or(&[]);
-            let best = match tr.jersey.best(roster, min_s, min_l) {
+            let k = if roster.is_empty() { 2.0 } else { 1.0 };
+            let best = match tr.jersey.best(roster, min_s * k, min_l * k) {
                 Some(b) => b,
                 None => continue,
             };
-            if tr.confirmed == Some(best) {
+            // A better OCR reading during an uninterrupted track can simply correct a mistaken
+            // number. It is not evidence of substitution; only a re-taken slot is.
+            if tr.confirmed != Some(best) {
+                tr.confirmed = Some(best);
+                tr.confirmed_score = 0.0;
+            }
+            tr.confirmed_score = tr.confirmed_score.max(tr.jersey.score_of(best));
+            if tr.confirmed_score < sub_min {
                 continue;
             }
-            match tr.confirmed {
-                None => {
-                    if let (Some(before), Some(at)) = (tr.number_before, tr.retaken_at) {
-                        if before != best && t - at < 600.0 {
-                            ev.push(SubEvent { t, team: tr.team, slot: tr.id, out_number: Some(before), in_number: Some(best), kind: SubKind::Confirmed });
-                        }
-                    }
+            if let (Some(before), Some(at)) = (tr.number_before.take(), tr.retaken_at) {
+                if before != best && t - at < 600.0 {
+                    ev.push(SubEvent { t, team: tr.team, slot: tr.id, out_number: Some(before), in_number: Some(best), kind: SubKind::Confirmed });
                 }
-                // A better OCR reading during an uninterrupted track can simply
-                // correct a mistaken number. It is not evidence of substitution.
-                Some(_) => {},
             }
-            tr.confirmed = Some(best);
-            tr.number_before = None;
         }
         self.events_log.extend(ev.iter().cloned());
         ev
@@ -502,6 +520,9 @@ impl Minimap {
         use jersey::{ctc_greedy, parse_number};
         let (team, keeper) = self.tracker.tracks().iter().find(|x| x.id == track).map(|x| (x.team, x.is_keeper()))?;
         let roster = self.roster_for_track(team, keeper);
+        if self.cfg.keep_readings {
+            self.log_reading(track, probs, t);
+        }
         if roster.is_empty() {
             let (s, c) = ctc_greedy(probs, t);
             let n = parse_number(&s)?;
@@ -511,21 +532,52 @@ impl Minimap {
             self.add_jersey_reading(track, n, c);
             return Some((n, c));
         }
-        // the crop must show some digit at all, else every roster number is equally (un)likely
-        if ctc_greedy(probs, t).0.is_empty() {
-            return None;
-        }
-        let ev = jersey::roster_evidence(probs, t, &roster);
-        let (n, post, _) = *ev.first()?;
-        if post < 0.5 {
-            return None;
-        }
-        // evidence for every plausible roster number (the runner-up matters when the best one is
-        // already taken by a teammate); a partial match counts less than a full one
-        for (m, p, partial) in ev.into_iter().filter(|e| e.1 >= 0.05) {
-            self.add_jersey_reading(track, m, if partial { p * 0.6 } else { p });
+        // only readings that are more often right than wrong vote: half-legible crops are plentiful
+        // and, taken at face value, outvote the few clear ones
+        let votes = jersey::reading_votes(probs, t, &roster);
+        let (n, post) = *votes.first()?;
+        for (m, w) in votes {
+            self.add_jersey_reading(track, m, w);
         }
         Some((n, post))
+    }
+
+    fn log_reading(&mut self, track: u32, probs: &[f32], t: usize) {
+        let squads: Vec<(Team, u8)> = [Team::Home, Team::Away].iter().flat_map(|&tm| self.roster_for(tm).iter().map(move |&n| (tm, n))).collect();
+        let numbers: Vec<u8> = squads.iter().map(|s| s.1).collect();
+        let ev = jersey::reading_evidence(probs, t, &numbers);
+        if ev.is_empty() {
+            return;
+        }
+        let (txt, conf) = jersey::ctc_read(probs, t);
+        let n = jersey::parse_number(&txt).filter(|_| conf >= 0.9);
+        if let Some(tr) = self.tracker.tracks().iter().find(|x| x.id == track) {
+            // the same number in both squads: the shirt decides
+            let who: Vec<(Team, u8)> = squads.iter().copied().filter(|s| Some(s.1) == n).collect();
+            let sure = if who.len() == 1 { who.first().copied() } else { who.iter().copied().find(|s| s.0 == tr.team) };
+            self.readings.push(resolve::Reading { t: self.now, id: tr.id, segment: tr.segment, evidence: squads.iter().zip(ev).map(|(s, e)| (s.0, s.1, e.1)).collect(), sure });
+        }
+    }
+
+    /// Keep what the player of a track looks like in the current frame (see [`look`]).
+    pub fn add_look(&mut self, track: u32, d: [i8; look::LEN]) {
+        if !self.cfg.keep_readings {
+            return;
+        }
+        if let Some(tr) = self.tracker.tracks().iter().find(|x| x.id == track && !x.referee) {
+            if let Some(b) = tr.bbox {
+                self.looks.push(look::Seen { t: self.now, id: tr.id, segment: tr.segment, team: tr.team, foot: b.cy + b.h * 0.5, h: b.h, d });
+            }
+        }
+    }
+
+    pub fn looks(&self) -> &[look::Seen] {
+        &self.looks
+    }
+
+    /// The readings kept with `Config::keep_readings`.
+    pub fn readings(&self) -> &[resolve::Reading] {
+        &self.readings
     }
 
     /// Feed an OCR reading for a track.

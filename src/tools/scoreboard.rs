@@ -19,8 +19,10 @@ use serde_json::{json, Value};
 use super::calib::{open_browser, read_request, respond};
 use super::video::{FrameReader, VideoInfo};
 use crate::scoreboard::cells::CellReader;
+use crate::scoreboard::clock::{BoardCourse, ClockReader};
 use crate::scoreboard::find::{self, Burst, BurstBuilder, Candidate};
 use crate::scoreboard::quad::{self, Quad};
+use crate::scoreboard::shot::{ShotCfg, ShotChange, ShotCourse, ShotReader};
 use crate::scoreboard::{Board, Channel, Config, DetectCfg, FieldCfg, HomeSide, Reading};
 
 // ---------------------------------------------------------------- file
@@ -63,6 +65,10 @@ fn quad_from(v: &Value) -> Option<Quad> {
     Some(q)
 }
 
+fn shot_from(v: &Value) -> Option<ShotCfg> {
+    Some(ShotCfg { corners: quad_from(&v["corners"])?, gap_ratio: v["gap_ratio"].as_f64().unwrap_or(0.45) })
+}
+
 pub fn to_json(c: &Config) -> Value {
     let d = &c.detect;
     let mut v = json!({
@@ -82,6 +88,9 @@ pub fn to_json(c: &Config) -> Value {
     }
     if let Some(t) = c.time {
         v["time"] = json!(t);
+    }
+    if let Some(c) = &c.shot_clock {
+        v["shot_clock"] = json!({"corners": c.corners, "gap_ratio": c.gap_ratio});
     }
     v
 }
@@ -119,6 +128,10 @@ pub fn from_json(v: &Value) -> Result<Config, String> {
         period: field_from(&v["period"]),
         home: if v["home"] == "right" { HomeSide::Right } else { HomeSide::Left },
         time: v["time"].as_f64(),
+        shot_clock: match &v["shot_clock"] {
+            Value::Null => None,
+            c => Some(shot_from(c).ok_or_else(|| bad("shot_clock"))?),
+        },
     };
     c.validate().map_err(|e| format!("scoreboard.json: {e}"))?;
     Ok(c)
@@ -186,8 +199,9 @@ pub fn quality(readings: &[Reading]) -> Value {
 
 // ---------------------------------------------------------------- reading a video
 
-/// ffmpeg that decodes only `region` of the video, every frame, as RGB24.
-fn spawn_crop(input: &str, region: [usize; 4], start: f64, duration: Option<f64>) -> Result<Child, String> {
+/// ffmpeg that decodes only `region` of the video, every frame, as RGB24. `second`: another region
+/// of the same frames, below the first in the same picture ([`stacked`]).
+fn spawn_crop(input: &str, region: [usize; 4], second: Option<[usize; 4]>, start: f64, duration: Option<f64>) -> Result<Child, String> {
     let mut c = Command::new("ffmpeg");
     // no hardware decoding here: for a small crop the copy of every full frame back from the GPU
     // makes it several times slower than decoding in software
@@ -199,9 +213,278 @@ fn spawn_crop(input: &str, region: [usize; 4], start: f64, duration: Option<f64>
     if let Some(d) = duration {
         c.args(["-t", &format!("{d}")]);
     }
-    let [x, y, w, h] = region;
-    c.args(["-an", "-sn", "-vf", &format!("crop={w}:{h}:{x}:{y}"), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
+    let cut = |r: [usize; 4]| format!("crop={}:{}:{}:{}", r[2], r[3], r[0], r[1]);
+    let filter = match second {
+        None => cut(region),
+        Some(r) => {
+            let w = stacked(region, second)[0];
+            format!("split[a][b];[a]{},pad={w}:{}[c];[b]{},pad={w}:{}[d];[c][d]vstack", cut(region), region[3], cut(r), r[3])
+        }
+    };
+    c.args(["-an", "-sn", "-vf", &filter, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
     c.stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().map_err(|e| tr!("ffmpeg nicht gefunden ({e})", "ffmpeg not found ({e})", "ffmpeg introuvable ({e})", "no se encuentra ffmpeg ({e})"))
+}
+
+/// Size of the picture [`spawn_crop`] delivers.
+fn stacked(region: [usize; 4], second: Option<[usize; 4]>) -> [usize; 2] {
+    second.map_or([region[2], region[3]], |r| [region[2].max(r[2]), region[3] + r[3]])
+}
+
+/// The part of a stacked picture that starts at row `y0`.
+fn unstack(rgb: &[u8], width: usize, y0: usize, w: usize, h: usize, out: &mut Vec<u8>) {
+    out.clear();
+    for y in y0..y0 + h {
+        out.extend_from_slice(&rgb[y * width * 3..(y * width + w) * 3]);
+    }
+}
+
+/// Two readers on one stream of the board: the digit reader (score, period, a first clock) on its
+/// usual region and the clock of the whole video ([`ClockReader`]) with more room around it.
+struct Both {
+    wide: [usize; 4],
+    region: [usize; 4],
+    clock: Option<ClockReader>,
+    left: Option<ClockReader>,
+    right: Option<ClockReader>,
+    crop: Vec<u8>,
+    shot: Option<ShotReader>,
+    part: Vec<u8>,
+}
+
+impl Both {
+    fn new(cfg: &Config, w: usize, h: usize) -> Self {
+        let region = cfg.region(w, h, 8);
+        let m = cfg.region(w, h, ClockReader::margin(cfg, w));
+        let (x0, y0) = (m[0].min(region[0]), m[1].min(region[1]));
+        let (x1, y1) = ((m[0] + m[2]).max(region[0] + region[2]), (m[1] + m[3]).max(region[1] + region[3]));
+        let wide = [x0, y0, x1 - x0, y1 - y0];
+        Self { wide, region, clock: ClockReader::new(cfg, w, h, wide), left: ClockReader::new_score(cfg, &cfg.left_score, w, h, wide), right: ClockReader::new_score(cfg, &cfg.right_score, w, h, wide), crop: vec![0; region[2] * region[3] * 3],
+            shot: cfg.shot_clock.as_ref().map(|c| ShotReader::new(c, cfg.frame, w, h)), part: Vec::new() }
+    }
+
+    fn second(&self) -> Option<[usize; 4]> {
+        self.shot.as_ref().map(|s| s.region())
+    }
+
+    /// Bytes of one frame from [`spawn_crop`].
+    fn bytes(&self) -> usize {
+        let [w, h] = stacked(self.wide, self.second());
+        w * h * 3
+    }
+
+    /// Feed one frame of the wide region; returns the part the digit reader gets.
+    fn push(&mut self, t: f64, rgb: &[u8]) -> &[u8] {
+        let width = stacked(self.wide, self.second())[0];
+        let mut part = std::mem::take(&mut self.part);
+        let rgb = match &mut self.shot {
+            None => rgb,
+            Some(s) => {
+                let r = s.region();
+                unstack(rgb, width, self.wide[3], r[2], r[3], &mut part);
+                s.push(t, &part);
+                unstack(rgb, width, 0, self.wide[2], self.wide[3], &mut part);
+                &part
+            }
+        };
+        for c in [&mut self.clock, &mut self.left, &mut self.right].into_iter().flatten() {
+            c.push(t, rgb);
+        }
+        let (dx, dy, w) = (self.region[0] - self.wide[0], self.region[1] - self.wide[1], self.region[2] * 3);
+        for y in 0..self.region[3] {
+            let o = ((dy + y) * self.wide[2] + dx) * 3;
+            self.crop[y * w..(y + 1) * w].copy_from_slice(&rgb[o..o + w]);
+        }
+        self.part = part;
+        &self.crop
+    }
+
+    fn course(self) -> BoardCourse {
+        let mut out = BoardCourse { shot: self.shot.as_ref().and_then(|s| s.finish()), ..Default::default() };
+        // under two minutes there is no course of a game to find
+        let Some(mut c) = self.clock.filter(|c| c.frames() > 700) else { return out };
+        // a short clip shows too few different digits to correct the calibration by
+        let long = c.frames() > 2500;
+        if long {
+            c.tune();
+        }
+        out.clock = c.finish();
+        if out.clock.values.is_empty() || !long {
+            return out;
+        }
+        // the scores move with the board as the clock does, and their digits look alike
+        let drift = c.board_drift();
+        for (r, o) in [(self.left, &mut out.left), (self.right, &mut out.right)] {
+            if let Some(mut r) = r {
+                r.set_drift(drift.clone());
+                r.tune_score(Some(c.layout()));
+                *o = r.finish_score();
+            }
+        }
+        out
+    }
+}
+
+/// What the course of the whole video says at `t`: clock, home, away (`None`: not found there).
+fn board_at(c: &BoardCourse, home: HomeSide, t: f64) -> [Option<u32>; 3] {
+    let (l, r) = (c.left.at(t), c.right.at(t));
+    let (h, a) = if home == HomeSide::Left { (l, r) } else { (r, l) };
+    [c.clock.at(t), h, a]
+}
+
+/// Put clock and scores of the whole video into readings.
+pub fn apply_board(rs: &mut [Reading], c: &BoardCourse, home: HomeSide) {
+    for r in rs.iter_mut() {
+        let [k, h, a] = board_at(c, home, r.t);
+        r.clock = if c.clock.values.is_empty() { r.clock } else { k };
+        r.home = h.or(r.home);
+        r.away = a.or(r.away);
+    }
+}
+
+/// Put clock and scores of the whole video into the scoreboard events of a result file. Returns
+/// the number of events changed.
+pub fn apply_board_file(path: &std::path::Path, c: &BoardCourse, home: HomeSide) -> Result<usize, String> {
+    if c.clock.values.is_empty() {
+        return Ok(0);
+    }
+    let txt = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let (mut out, mut n) = (String::with_capacity(txt.len()), 0);
+    // a result computed again from the detections (`replay`) carries no board: one event per second
+    let bare = !txt.contains("\"type\":\"scoreboard\"");
+    let mut next = f64::MIN;
+    for l in txt.lines() {
+        if bare && !l.trim().is_empty() {
+            let mut v: Value = serde_json::from_str(l).map_err(|e| format!("{}: {e}", path.display()))?;
+            if let Some(t) = v["t"].as_f64().filter(|t| *t >= next) {
+                let [clock, h, a] = board_at(c, home, t);
+                if clock.is_some() || h.is_some() || a.is_some() {
+                    if let Some(ev) = v["events"].as_array_mut() {
+                        ev.push(reading_json(&Reading { t, home: h, away: a, clock, period: None }));
+                        n += 1;
+                    }
+                }
+                next = t + 1.0;
+                out.push_str(&v.to_string());
+                out.push('\n');
+                continue;
+            }
+        }
+        if bare || !l.contains("\"scoreboard\"") {
+            out.push_str(l);
+            out.push('\n');
+            continue;
+        }
+        let mut v: Value = serde_json::from_str(l).map_err(|e| format!("{}: {e}", path.display()))?;
+        for e in v["events"].as_array_mut().into_iter().flatten().filter(|e| e["type"] == "scoreboard") {
+            let Some(t) = e["t"].as_f64() else { continue };
+            let new = board_at(c, home, t);
+            for (k, x) in ["clock", "home", "away"].into_iter().zip(new) {
+                if let Some(x) = x {
+                    e[k] = json!(x);
+                }
+            }
+            n += usize::from(new.iter().any(|x| x.is_some()));
+        }
+        out.push_str(&v.to_string());
+        out.push('\n');
+    }
+    let tmp = path.with_extension("jsonl.tmp");
+    std::fs::write(&tmp, out).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(n)
+}
+
+/// Put the shot clock into a result file: `shot_clock` in the scoreboard events, and an event
+/// `{"type": "shot_clock", "what": "timeout" | "expired" | "reset"}` where a time-out was counted, the
+/// time ran out or a new one began (`"to"`: 24 or 14); `"show"` with the `"value"` for every change
+/// of the display (`null`: dark), `"hidden"` when somebody stood in front of it. Returns the number of readings with a shot clock.
+pub fn apply_shot_file(path: &std::path::Path, c: &ShotCourse) -> Result<usize, String> {
+    let txt = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut marks: Vec<(f64, &str, Option<u32>)> = c.timeouts().into_iter().map(|t| (t, "timeout", None)).chain(c.expired().into_iter().map(|t| (t, "expired", None))).collect();
+    marks.extend(c.changes.iter().map(|c| (c.t, if c.hidden { "hidden" } else { "show" }, c.value)));
+    marks.extend(c.resets().into_iter().map(|(t, v)| (t, "reset", Some(v))));
+    marks.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut marks = marks.into_iter().peekable();
+    // only a part of the video was read: the rest stays as it is
+    let from = c.changes.first().map_or(f64::MAX, |c| c.t);
+    let inside = |e: &Value| e["t"].as_f64().is_some_and(|t| t >= from - 1.0 && t <= c.end + 1.0);
+    let (mut out, mut n) = (String::with_capacity(txt.len()), 0);
+    for l in txt.lines() {
+        let mut v: Value = match serde_json::from_str(l) {
+            Ok(v) => v,
+            Err(_) if l.trim().is_empty() => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        let (Some(t), Some(ev)) = (v["t"].as_f64(), v["events"].as_array_mut()) else {
+            out.push_str(l);
+            out.push('\n');
+            continue;
+        };
+        ev.retain(|e| e["type"] != "shot_clock" || !inside(e));
+        for e in ev.iter_mut().filter(|e| e["type"] == "scoreboard" && inside(e)) {
+            let x = e["t"].as_f64().and_then(|t| c.at(t));
+            e["shot_clock"] = json!(x);
+            n += usize::from(x.is_some());
+        }
+        while let Some((at, what, to)) = marks.next_if(|m| m.0 <= t) {
+            let mut e = json!({"type": "shot_clock", "what": what, "t": (at * 10.0).round() / 10.0});
+            match what {
+                "show" => e["value"] = json!(to),
+                "reset" => e["to"] = json!(to),
+                _ => {}
+            }
+            ev.push(e);
+        }
+        out.push_str(&v.to_string());
+        out.push('\n');
+    }
+    let tmp = path.with_extension("jsonl.tmp");
+    std::fs::write(&tmp, out).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(n)
+}
+
+/// The shot clock of a result file, change by change (`None`: not read).
+pub fn shot_course<'a>(frames: impl IntoIterator<Item = &'a Value>) -> Option<ShotCourse> {
+    let mut changes: Vec<ShotChange> = Vec::new();
+    let mut end = 0.0;
+    for f in frames {
+        for e in f["events"].as_array().into_iter().flatten().filter(|e| e["type"] == "shot_clock") {
+            let Some(t) = e["t"].as_f64() else { continue };
+            match e["what"].as_str() {
+                Some("show") => changes.push(ShotChange { t, value: e["value"].as_u64().map(|v| v as u32), hidden: false }),
+                Some("hidden") => changes.push(ShotChange { t, value: None, hidden: true }),
+                _ => {}
+            }
+        }
+        end = f["t"].as_f64().unwrap_or(end);
+    }
+    changes.sort_by(|a, b| a.t.total_cmp(&b.t));
+    (!changes.is_empty()).then_some(ShotCourse { changes, seen: 1.0, end })
+}
+
+/// The shot clock of a result file for its evaluation (`null`: not read).
+pub fn shot_summary(frames: &[Value]) -> Value {
+    let ev = || frames.iter().flat_map(|f| f["events"].as_array().into_iter().flatten());
+    let (mut all, mut read) = (0usize, 0usize);
+    for e in ev().filter(|e| e["type"] == "scoreboard" && e.get("shot_clock").is_some()) {
+        all += 1;
+        read += usize::from(e["shot_clock"].is_u64());
+    }
+    if all == 0 {
+        return Value::Null;
+    }
+    let times = |what: &str| ev().filter(|e| e["type"] == "shot_clock" && e["what"] == what).filter_map(|e| e["t"].as_f64()).collect::<Vec<_>>();
+    json!({"read": (read as f64 / all as f64 * 100.0).round() / 100.0, "timeouts": times("timeout"), "expired": times("expired")})
+}
+
+/// What to say about the shot clock after reading (`None`: none is set up).
+pub fn shot_report(cfg: &Config, c: &BoardCourse) -> Option<String> {
+    cfg.shot_clock.as_ref()?;
+    Some(match &c.shot {
+        Some(s) => tr!("Wurfuhr: in {:.0} % der Zeit zu sehen, Auszeiten: {}, abgelaufen: {}", "Shot clock: seen {:.0} % of the time, time-outs: {}, run out: {}", "Chronomètre de tir : visible {:.0} % du temps, temps morts : {}, écoulé : {}", "Reloj de posesión: visible el {:.0} % del tiempo, tiempos muertos: {}, agotado: {}", s.seen * 100.0, s.timeouts().len(), s.expired().len()),
+        None => trs!("Wurfuhr: an der eingestellten Stelle nicht lesbar – Einmessung prüfen.", "Shot clock: not readable at the place set – check the calibration.", "Chronomètre de tir : illisible à l'endroit indiqué – vérifiez le calibrage.", "Reloj de posesión: no se puede leer en el lugar indicado; revisa la calibración.").to_string(),
+    })
 }
 
 /// The digit reader for `region`. When the reading does not start at the calibration frame, the
@@ -211,7 +494,7 @@ fn reader(input: &str, info: &VideoInfo, cfg: &Config, region: [usize; 4], start
     let mut r = CellReader::new(cfg, w, h, region, info.fps);
     if let Some(tc) = cfg.time.filter(|tc| (tc - start).abs() > 5.0) {
         let mut probe = CellReader::new(cfg, w, h, region, info.fps);
-        let mut child = spawn_crop(input, region, (tc - 5.0).max(0.0), Some(12.0))?;
+        let mut child = spawn_crop(input, region, None, (tc - 5.0).max(0.0), Some(12.0))?;
         if let Some(mut out) = child.stdout.take() {
             let mut buf = vec![0u8; region[2] * region[3] * 3];
             while out.read_exact(&mut buf).is_ok() {
@@ -266,21 +549,25 @@ pub struct Stream {
     finished: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<Result<usize, String>>>,
+    both: Arc<std::sync::Mutex<Option<Both>>>,
 }
 
 impl Stream {
     pub fn start(input: &str, info: &VideoInfo, cfg: &Config, start: f64, duration: Option<f64>) -> Result<Self, String> {
         let (w, h) = (info.w as usize, info.h as usize);
-        let region = cfg.region(w, h, 8);
-        let mut child = spawn_crop(input, region, start, duration)?;
+        let mut both = Both::new(cfg, w, h);
+        let (region, wide) = (both.region, both.wide);
+        let mut child = spawn_crop(input, wide, both.second(), start, duration)?;
         let mut out = child.stdout.take().ok_or("no ffmpeg stdout")?;
         let mut det = reader(input, info, cfg, region, start)?;
+        let kept = Arc::new(std::sync::Mutex::new(None));
+        let kept2 = kept.clone();
         let (tx, rx) = channel();
         let progress = Arc::new(AtomicU64::new((start.max(0.0) * 1000.0) as u64));
         let (finished, stop) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let (p2, f2, s2, fps) = (progress.clone(), finished.clone(), stop.clone(), info.fps.max(1.0));
         let handle = std::thread::spawn(move || {
-            let mut buf = vec![0u8; region[2] * region[3] * 3];
+            let mut buf = vec![0u8; both.bytes()];
             let mut i = 0usize;
             let res = loop {
                 if s2.load(Ordering::Relaxed) {
@@ -290,7 +577,7 @@ impl Stream {
                     break Ok(i);
                 }
                 let t = start + i as f64 / fps;
-                if let Some(raw) = det.push_frame(&buf) {
+                if let Some(raw) = det.push_frame(both.push(t, &buf)) {
                     // the reading belongs to the middle of its window
                     let tm = t - (det.window_frames() as f64 - 1.0) / 2.0 / fps;
                     if tx.send(det.reading(tm, &raw)).is_err() {
@@ -302,10 +589,13 @@ impl Stream {
             };
             let _ = child.kill();
             let _ = child.wait();
+            if let Ok(mut k) = kept2.lock() {
+                *k = Some(both);
+            }
             f2.store(true, Ordering::SeqCst);
             res
         });
-        Ok(Self { rx, buffered: Vec::new(), progress, finished, stop, handle: Some(handle) })
+        Ok(Self { rx, buffered: Vec::new(), progress, finished, stop, handle: Some(handle), both: kept })
     }
 
     /// The readings up to video time `t` received so far (does not wait).
@@ -316,7 +606,8 @@ impl Stream {
     }
 
     /// Wait until the stream has read up to `t` (or ended), stop it and return the rest up to `t`.
-    pub fn finish_until(mut self, t: f64) -> Vec<Reading> {
+    /// The second value is the board (clock, scores) of the whole video.
+    pub fn finish_until(mut self, t: f64) -> (Vec<Reading>, BoardCourse) {
         while !self.finished.load(Ordering::SeqCst) && (self.progress.load(Ordering::Relaxed) as f64) / 1000.0 < t {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -327,7 +618,8 @@ impl Stream {
             drop(std::mem::replace(&mut self.rx, channel().1));
             let _ = h.join();
         }
-        rest
+        let both = self.both.lock().ok().and_then(|mut b| b.take());
+        (rest, both.map(|b| b.course()).unwrap_or_default())
     }
 }
 
@@ -338,19 +630,20 @@ impl Drop for Stream {
 }
 
 /// Read the whole range in one go (command `scoreboard`). `on_progress(t)` is called now and then.
-pub fn read_video(input: &str, info: &VideoInfo, cfg: &Config, start: f64, duration: Option<f64>, mut on_progress: impl FnMut(f64)) -> Result<Vec<Reading>, String> {
+pub fn read_video(input: &str, info: &VideoInfo, cfg: &Config, start: f64, duration: Option<f64>, mut on_progress: impl FnMut(f64)) -> Result<(Vec<Reading>, BoardCourse), String> {
     let (w, h) = (info.w as usize, info.h as usize);
-    let region = cfg.region(w, h, 8);
-    let mut child = spawn_crop(input, region, start, duration)?;
+    let mut both = Both::new(cfg, w, h);
+    let (region, wide) = (both.region, both.wide);
+    let mut child = spawn_crop(input, wide, both.second(), start, duration)?;
     let mut out = child.stdout.take().ok_or("no ffmpeg stdout")?;
     let mut det = reader(input, info, cfg, region, start)?;
-    let mut buf = vec![0u8; region[2] * region[3] * 3];
+    let mut buf = vec![0u8; both.bytes()];
     let mut v = Vec::new();
     let fps = info.fps.max(1.0);
     let mut i = 0usize;
     while out.read_exact(&mut buf).is_ok() {
         let t = start + i as f64 / fps;
-        if let Some(raw) = det.push_frame(&buf) {
+        if let Some(raw) = det.push_frame(both.push(t, &buf)) {
             v.push(det.reading(t - (det.window_frames() as f64 - 1.0) / 2.0 / fps, &raw));
         }
         if i % 250 == 0 {
@@ -359,7 +652,9 @@ pub fn read_video(input: &str, info: &VideoInfo, cfg: &Config, start: f64, durat
         i += 1;
     }
     let _ = child.wait();
-    Ok(v)
+    let course = both.course();
+    apply_board(&mut v, &course, cfg.home);
+    Ok((v, course))
 }
 
 // ---------------------------------------------------------------- calibration page
@@ -513,7 +808,11 @@ fn info_json(s: &Session, info: &VideoInfo, existing: &Option<Config>, lang: &st
         }
         None => (Value::Null, Value::Null, "left"),
     };
-    json!({"w": info.w, "h": info.h, "time": s.time, "moments": s.moments.iter().map(|m| json!({"t": m.0.round(), "score": m.1.round()})).collect::<Vec<_>>(), "lang": lang, "candidates": cands_json(&s.cands), "saved": saved, "fields": fields, "home": home})
+    let shot = existing.as_ref().and_then(|c| {
+        let (sx, sy) = (info.w as f64 / c.frame[0] as f64, info.h as f64 / c.frame[1] as f64);
+        c.shot_clock.as_ref().map(|s| s.corners.map(|p| [p[0] * sx, p[1] * sy]))
+    });
+    json!({"w": info.w, "h": info.h, "time": s.time, "moments": s.moments.iter().map(|m| json!({"t": m.0.round(), "score": m.1.round()})).collect::<Vec<_>>(), "lang": lang, "candidates": cands_json(&s.cands), "saved": saved, "fields": fields, "home": home, "shot_clock": shot})
 }
 
 fn save_from(body: &str, sess: &mut Session, info: &VideoInfo, prev: Option<&Config>, out: &str) -> Result<(), String> {
@@ -536,6 +835,7 @@ fn save_from(body: &str, sess: &mut Session, info: &VideoInfo, prev: Option<&Con
         period: f.remove("period"),
         home: if v["home"] == "right" { HomeSide::Right } else { HomeSide::Left },
         time: Some(sess.time),
+        shot_clock: quad_from(&v["shot_clock"]).map(|c| ShotCfg { corners: quad::order_quad(&c), gap_ratio: prev.and_then(|p| p.shot_clock.as_ref()).map_or(0.45, |s| s.gap_ratio) }),
     };
     cfg.validate()?;
     save(&cfg, out)
@@ -673,6 +973,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn two_regions_come_in_one_picture() {
+        // 4 x 2 above 2 x 3, padded to a width of 4
+        assert_eq!(stacked([0, 0, 4, 2], Some([10, 10, 2, 3])), [4, 5]);
+        let rgb: Vec<u8> = (0..4 * 5 * 3).map(|x| x as u8).collect();
+        let mut out = Vec::new();
+        unstack(&rgb, 4, 2, 2, 3, &mut out);
+        assert_eq!((out.len(), out[0], out[5], out[6]), (18, 24, 29, 36));
+    }
+
+    #[test]
+    fn the_shot_clock_goes_into_a_result_once() {
+        let c = |t: f64, v: u32| ShotChange { t, value: Some(v), hidden: false };
+        let mut changes = vec![c(0.0, 2), c(1.0, 1), c(2.0, 0), c(4.0, 60)];
+        changes.extend((1..10).map(|i| c(4.0 + i as f64, 60 - i)));
+        let course = ShotCourse { changes, seen: 1.0, end: 20.0 };
+        let path = std::env::temp_dir().join(format!("reco_shot_{}.jsonl", std::process::id()));
+        let line = |t: u32| json!({"t": t, "players": [], "events": [{"type": "scoreboard", "t": t, "clock": 9}]}).to_string();
+        std::fs::write(&path, (0..8).map(line).collect::<Vec<_>>().join("\n")).unwrap();
+        for _ in 0..2 {
+            assert_eq!(apply_shot_file(&path, &course).unwrap(), 8);
+        }
+        let frames: Vec<Value> = std::fs::read_to_string(&path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(frames[1]["events"][0]["shot_clock"], 1);
+        assert_eq!(shot_summary(&frames), json!({"read": 1.0, "timeouts": [4.0], "expired": [2.0]}));
+        assert_eq!(shot_summary(&[]), Value::Null);
+        let back = shot_course(&frames).unwrap();
+        assert_eq!((back.changes.len(), back.at(0.5), back.at(5.2)), (7, Some(2), Some(59)));
+        assert!(shot_course(&[]).is_none());
+    }
+
+
+    #[test]
     fn config_roundtrip_and_reading_formats() {
         let f = |x: f64, n: usize| FieldCfg { rect: [x, 10.0, 60.0, 40.0], digits: n, gap_ratio: 0.3, slant: 0.05, colon: 0.0 };
         let c = Config {
@@ -685,6 +1018,7 @@ mod tests {
             period: None,
             home: HomeSide::Right,
             time: Some(812.5),
+            shot_clock: Some(ShotCfg { corners: [[1.0, 2.0], [30.0, 2.0], [29.0, 22.0], [0.0, 22.0]], gap_ratio: 0.4 }),
         };
         let back = from_json(&to_json(&c)).unwrap();
         assert_eq!(back, c);

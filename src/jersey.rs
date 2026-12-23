@@ -176,6 +176,81 @@ pub fn roster_evidence(probs: &[f32], t: usize, roster: &[u8]) -> Vec<(u8, f32, 
     v
 }
 
+/// Free reading with the confidence of its **weakest** digit (a mean hides one guessed digit).
+pub fn ctc_read(probs: &[f32], t: usize) -> (String, f32) {
+    let (mut out, mut conf, mut prev) = (String::new(), 1.0f32, 0usize);
+    for step in 0..t {
+        let row = &probs[step * DIGIT_CLASSES..(step + 1) * DIGIT_CLASSES];
+        let sum: f32 = row.iter().sum::<f32>().max(1e-9);
+        let (b, p) = row.iter().enumerate().fold((0usize, -1.0f32), |m, (i, x)| if *x > m.1 { (i, *x) } else { m });
+        if b != prev && b != 0 {
+            out.push((b'0' + (b as u8 - 1)) as char);
+            conf = conf.min(p / sum);
+        }
+        prev = b;
+    }
+    let c = if out.is_empty() { 0.0 } else { conf };
+    (out, c)
+}
+
+/// How often a free reading of this confidence is right. Measured on a real game (panorama 3840 px
+/// wide, neighbouring readings of the same player): 94 % from 0.9 up, 80 % from 0.8, about half
+/// around 0.6 and worthless below 0.5.
+fn reliability(conf: f32) -> f64 {
+    const P: [(f32, f64); 7] = [(0.0, 0.0), (0.4, 0.1), (0.6, 0.5), (0.75, 0.67), (0.85, 0.8), (0.95, 0.94), (1.0, 0.96)];
+    let k = P.windows(2).find(|w| conf <= w[1].0).unwrap_or(&P[5..7]);
+    let f = ((conf - k[0].0) / (k[1].0 - k[0].0)).clamp(0.0, 1.0) as f64;
+    k[0].1 + f * (k[1].1 - k[0].1)
+}
+
+/// Votes of one reading for the live vote per slot: how likely the reading is right, shared among
+/// the squad numbers it fits (a single digit counts a quarter for the two-digit numbers it is part
+/// of). Empty when the reading is more likely wrong than right.
+pub fn reading_votes(probs: &[f32], t: usize, squad: &[u8]) -> Vec<(u8, f32)> {
+    let (s, conf) = ctc_read(probs, t);
+    let r = reliability(conf);
+    if r < 0.5 {
+        return Vec::new();
+    }
+    let fit = fits(&s, squad);
+    let sum: f64 = fit.iter().sum();
+    let mut v: Vec<(u8, f32)> = squad.iter().zip(&fit).filter(|x| *x.1 > 0.0).map(|(n, f)| (*n, (r * f / sum) as f32)).collect();
+    v.sort_by(|a, b| b.1.total_cmp(&a.1));
+    v
+}
+
+/// How well a free reading fits each number: 1 = the same, a quarter = one digit of two, else 0.
+fn fits(s: &str, numbers: &[u8]) -> Vec<f64> {
+    const PARTIAL: f64 = 0.25;
+    let read = parse_number(s);
+    numbers
+        .iter()
+        .map(|n| {
+            let d = n.to_string();
+            if read.is_none() { 0.0 } else if read == Some(*n) { 1.0 } else if s.len() == 1 && d.len() == 2 && d.contains(s) { PARTIAL } else { 0.0 }
+        })
+        .collect()
+}
+
+/// Log-likelihood ratio of one reading for each number in `numbers` against "says nothing"
+/// (> 0 speaks for the number, < 0 against it). A single digit also fits the two-digit numbers it
+/// is part of (the other digit hidden in a fold), at a quarter of the weight. Empty = no evidence.
+pub fn reading_evidence(probs: &[f32], t: usize, numbers: &[u8]) -> Vec<(u8, f32)> {
+    let (s, conf) = ctc_read(probs, t);
+    let r = reliability(conf);
+    if parse_number(&s).is_none() || r <= 0.0 || numbers.is_empty() {
+        return Vec::new();
+    }
+    let fit = fits(&s, numbers);
+    let sum: f64 = fit.iter().sum();
+    if sum <= 0.0 {
+        return Vec::new(); // a number nobody wears: a misreading, not evidence against anyone
+    }
+    let k = numbers.len() as f64;
+    // mixture of "read correctly" and "anything"
+    numbers.iter().zip(&fit).map(|(n, f)| (*n, (r * f / sum * k + (1.0 - r)).max(1e-3).ln() as f32)).collect()
+}
+
 /// Goalkeeper numbers in a roster string: a number followed directly by `g`, `gk`, `tw`, `t`, `k`, `p` or `*`
 /// (goalkeeper / Torwart / keeper / portero), e.g. "1g, 4, 5, 12tw" -> `[1, 12]`. Use [`parse_roster`] for all numbers.
 pub fn parse_roster_keepers(s: &str) -> Vec<u8> {

@@ -235,7 +235,48 @@ impl Config {
     }
 }
 
+/// Only actual clock observations can establish a stoppage. Missing readings
+/// interrupt the run. A normal seconds display may repeat for almost a second.
+#[derive(Default)]
+struct StopEvidence {
+    run: Option<(u32, f64, f64, usize)>,
+    last_stop: Option<f64>,
+}
+
+impl StopEvidence {
+    fn observe(&mut self, t: f64, clock: Option<u32>) {
+        let Some(c) = clock else { self.run = None; return };
+        let (start, count) = match self.run {
+            Some((prev, first, last, n)) if prev == c && t > last && t - last <= 1.25 => (first, n + 1),
+            _ => (t, 1),
+        };
+        self.run = Some((c, start, t, count));
+        if count >= 3 && t - start >= 1.5 { self.last_stop = Some(t); }
+    }
+
+    fn supports(&self, t: f64, unseen: f32) -> bool {
+        self.last_stop.is_some_and(|at| at <= t && t - at <= (unseen as f64).min(15.0))
+    }
+}
+
+#[test]
+fn occlusion_does_not_prove_a_clock_stop() {
+    let mut evidence = StopEvidence::default();
+    for (t, c) in [(0.0, Some(120)), (0.5, Some(120)), (1.0, Some(119)),
+                   (1.5, None), (2.0, Some(119)), (4.0, Some(119)), (4.5, Some(119))] {
+        evidence.observe(t, c);
+        assert!(!evidence.supports(t, 5.0));
+    }
+    evidence.observe(5.0, Some(119));
+    evidence.observe(5.5, Some(119));
+    evidence.observe(6.0, None);
+    assert!(evidence.supports(6.0, 3.0));
+    assert!(!evidence.supports(10.0, 3.0));
+}
+
 pub struct Minimap {
+    stop_evidence: Option<StopEvidence>,
+    eligible_reentries: std::collections::HashMap<u32, f64>,
     cfg: Config,
     projector: Box<dyn Projector>,
     classifier: TeamClassifier,
@@ -258,6 +299,16 @@ pub struct Minimap {
 }
 
 impl Minimap {
+    /// Enable conservative live basketball substitutions, including during OCR outages.
+    pub fn guard_live_substitutions(&mut self) {
+        self.stop_evidence = Some(StopEvidence::default());
+        self.eligible_reentries.clear();
+    }
+
+    pub fn observe_game_clock(&mut self, t: f64, clock: Option<u32>) {
+        if let Some(evidence) = &mut self.stop_evidence { evidence.observe(t, clock); }
+    }
+
     /// Seed the existing time-limited line-up inference before the first live frame.
     /// This does not assign individual tracks or restrict subsequent OCR to starters.
     pub fn seed_starters(&mut self, team: Team, starters: &[u8]) -> bool {
@@ -282,7 +333,7 @@ impl Minimap {
         classifier.min_margin = cfg.team_margin;
         let tracker = Tracker::new(cfg.tracker.clone());
         let ball = BallTracker::new(cfg.ball.clone());
-        Self { cfg, projector, classifier, tracker, ball, last: None, events_log: Vec::new(), retakes: Vec::new(), sub_raised: Vec::new(), lineup: identity::Lineup::default(), outside: Default::default(), readings: Vec::new(), looks: Vec::new(), now: 0.0 }
+        Self { stop_evidence: None, eligible_reentries: Default::default(), cfg, projector, classifier, tracker, ball, last: None, events_log: Vec::new(), retakes: Vec::new(), sub_raised: Vec::new(), lineup: identity::Lineup::default(), outside: Default::default(), readings: Vec::new(), looks: Vec::new(), now: 0.0 }
     }
 
     pub fn tracker(&self) -> &Tracker {
@@ -455,8 +506,13 @@ impl Minimap {
         let side = |p: geom::Vec2| p.y.min(field.width - p.y); // distance to the nearer sideline, negative outside
         for e in events {
             let TrackerEvent::Retaken { id, team, last_pos, new_pos, unseen } = e;
+            self.eligible_reentries.remove(&id);
             let cooled = !self.sub_raised.iter().any(|r| r.0 == id && t - r.1 < self.cfg.sub_cooldown as f64);
             if !dropout && cooled && team != Team::Unknown && unseen >= self.cfg.sub_min_gone && side(last_pos) <= self.cfg.sub_leave_m && side(new_pos) <= self.cfg.sub_near_edge_m {
+                if self.stop_evidence.as_ref().is_some_and(|ev| ev.supports(t, unseen))
+                    && (last_pos.y < field.width * 0.5) == (new_pos.y < field.width * 0.5) {
+                    self.eligible_reentries.insert(id, t);
+                }
                 let out = self.tracker.tracks().iter().find(|x| x.id == id).and_then(|x| x.number_before);
                 ev.push(SubEvent { t, team, slot: id, out_number: out, in_number: None, kind: SubKind::Possible });
                 self.sub_raised.retain(|r| r.0 != id);
@@ -490,7 +546,10 @@ impl Minimap {
                 continue;
             }
             if let (Some(before), Some(at)) = (tr.number_before.take(), tr.retaken_at) {
-                if before != best && t - at < 600.0 {
+                // A new number in a reused slot alone may be an identity swap.
+                let supported = self.stop_evidence.is_none() ||
+                    (self.eligible_reentries.remove(&tr.id) == Some(at) && t - at <= 15.0);
+                if supported && before != best && t - at < 600.0 {
                     ev.push(SubEvent { t, team: tr.team, slot: tr.id, out_number: Some(before), in_number: Some(best), kind: SubKind::Confirmed });
                 }
             }

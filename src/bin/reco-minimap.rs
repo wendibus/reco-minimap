@@ -1278,8 +1278,12 @@ fn cmd_stats(o: &Opts, path: &str) {
         // machine-readable statistics per sport (the charts in the interface)
         let profile = o.s("court").map(|p| load_court(p).1).unwrap_or_else(SportProfile::basketball);
         let txt = std::fs::read_to_string(path).unwrap_or_else(|e| fail(format!("{path}: {e}")));
-        let frames: Vec<serde_json::Value> = txt.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        let mut frames: Vec<serde_json::Value> = txt.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        let filled = (profile.id == "basketball").then(|| basketball_history::resolve(&mut frames));
         let mut r = reco_minimap::tools::stats::report_with(&profile, &frames, direction_opt(o));
+        if let Some(count) = filled {
+            r["identity_backfill"] = serde_json::json!({"player_frames":count,"window_seconds":20});
+        }
         if let Some(p) = o.s("report") {
             add_match_report(&mut r, p, &frames, &profile);
         }
@@ -1825,6 +1829,7 @@ fn cmd_live(o: &Opts, input: &str) {
     let pick_roster = (mcfg.roster_home.iter().map(|&n| n as u64).collect::<Vec<_>>(), mcfg.roster_away.iter().map(|&n| n as u64).collect::<Vec<_>>());
     let mut mm = Minimap::new(mcfg, Box::new(projector));
     let mut minutes = basketball_minutes::Minutes::default();
+    let mut identity_history = basketball_history::History::default();
     for (flag, team) in [("starters-home", Team::Home), ("starters-away", Team::Away)] {
         if let Some(raw) = o.s(flag) {
             let starters = raw.split(',').map(|s| s.trim().parse::<u8>()).collect::<Result<Vec<_>, _>>();
@@ -2006,6 +2011,12 @@ fn cmd_live(o: &Opts, input: &str) {
         frame.rgb = Vec::new(); // free the big buffer early
         let age_ms = arrival.elapsed().as_secs_f64() * 1000.0;
         let mut v = state_json_with(&state, &sc);
+        if profile.id == "basketball" && numbers.is_some() {
+            let patches = identity_history.observe(&v);
+            if let Some(events) = v["events"].as_array_mut() {
+                events.extend(patches);
+            }
+        }
         if scorer.is_some() {
             v["live_minutes"] = minutes.frame(t, &state.events);
         }
@@ -3248,3 +3259,6 @@ mod tests {
 
 #[path = "basketball/minutes.rs"]
 mod basketball_minutes;
+
+#[path = "basketball/history.rs"]
+mod basketball_history;

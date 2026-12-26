@@ -1820,7 +1820,7 @@ fn cmd_live(o: &Opts, input: &str) {
         Err(e) => { eprintln!("{}", tr!("Anzeigetafel: eigener Strom nicht möglich ({e}), lese aus den analysierten Bildern", "Scoreboard: no stream of its own ({e}), reading the analysed frames", "Tableau d'affichage : pas de flux propre ({e}), lecture des images analysées", "Marcador: sin flujo propio ({e}), se leen las imágenes analizadas")); None }
     });
     let mut board = board_cfg.as_ref().filter(|_| board_stream.is_none()).map(|cfg| reco_minimap::tools::scoreboard::FrameBoard::new(cfg, info.w as usize, info.h as usize, o.f("board-fps", 2.0)));
-    let mut scorer = board_cfg.as_ref().filter(|_| profile.id == "basketball" && profile.goals.len() == 2).map(|_| reco_minimap::live_score::LiveScorer::new([profile.goals[0], profile.goals[1]], Default::default()));
+    let mut scorer = board_cfg.as_ref().filter(|_| profile.id == "basketball" && profile.goals.len() == 2).map(|_| reco_minimap::live_score::LiveScorer::broadcast([profile.goals[0], profile.goals[1]]));
     let mut scenes = o.has("scenes").then(|| { let mut d = SceneDetector::new(profile.clone()); d.direction = direction_opt(o); d });
     let pick_roster = (mcfg.roster_home.iter().map(|&n| n as u64).collect::<Vec<_>>(), mcfg.roster_away.iter().map(|&n| n as u64).collect::<Vec<_>>());
     let mut mm = Minimap::new(mcfg, Box::new(projector));
@@ -2021,13 +2021,10 @@ fn cmd_live(o: &Opts, input: &str) {
             }
             log_scores(&ev);
             let s = live_score.get_or_insert_with(Default::default);
-            for e in ev.iter().filter(|e| !e.retracted) {
-                match e.team {
-                    Team::Home => s.home = e.to,
-                    Team::Away => s.away = e.to,
-                    Team::Unknown => {}
-                }
-            }
+            // Late shooter updates refer to a past score, even after another basket.
+            let (home_score, away_score) = sc.score();
+            s.home = home_score.unwrap_or(s.home);
+            s.away = away_score.unwrap_or(s.away);
             if picking {
                 for e in &ev {
                     hub.offer_pick(&e.to_json(), pick_candidates(e, &v, &profile));

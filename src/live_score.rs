@@ -112,12 +112,20 @@ impl Snapshot {
             .into_iter()
             .flatten()
             .filter_map(|p| {
+                if p["state"] == "lost" { return None; }
                 let id = p["id"].as_u64()? as u32;
                 let pos = Vec2::new(p["x"].as_f64()? as f32, p["y"].as_f64()? as f32);
                 let ident = &p["identity"];
-                let number = ident["player"]["number"].as_u64().map(|n| n as u32).or_else(|| p["jersey"].as_u64().map(|n| n as u32));
+                // Conflicts retain the candidate for diagnostics only.
+                let consistent = ident["player"]["team"].as_str().is_none_or(|team| p["team"].as_str() == Some(team));
+                let number = if ident["status"] == "conflict" || !consistent {
+                    None
+                } else {
+                    ident["player"]["number"].as_u64().or_else(|| p["jersey"].as_u64())
+                        .filter(|n| *n < 100).map(|n| n as u32)
+                };
                 let status = ident["status"].as_str().unwrap_or("");
-                Some(Player { id, segment: p["segment"].as_u64().unwrap_or(0) as u32, team: team_of(p["team"].as_str().unwrap_or("")), pos, number, read: matches!(status, "confirmed" | "read") })
+                Some(Player { id, segment: p["segment"].as_u64().unwrap_or(0) as u32, team: team_of(p["team"].as_str().unwrap_or("")), pos, number, read: number.is_some() && (matches!(status, "confirmed" | "read" | "manual") || (status == "candidate" && ident["source"] == "read")) })
             })
             .collect();
         let attempts = v["events"]
@@ -248,7 +256,7 @@ pub struct LiveScorer {
     /// Tracklets to read first, until a time.
     prio: HashMap<(u32, u32), f64>,
     /// Latest number per tracklet (from the tracking).
-    numbers: HashMap<(u32, u32), (u32, bool)>,
+    numbers: HashMap<(u32, u32), (Team, u32, bool, f64)>,
 }
 
 impl LiveScorer {
@@ -267,9 +275,13 @@ impl LiveScorer {
         let t = s.t;
         for p in &s.players {
             if let Some(n) = p.number {
-                self.numbers.insert((p.id, p.segment), (n, p.read));
+                self.numbers.insert((p.id, p.segment), (p.team, n, p.read, t));
+            } else {
+                self.numbers.remove(&(p.id, p.segment));
             }
         }
+        let horizon = self.cfg.buffer_s.max(self.cfg.number_wait);
+        self.numbers.retain(|_, v| t - v.3 <= horizon);
         self.buf.push_back(s);
         while self.buf.front().is_some_and(|f| f.t < t - self.cfg.buffer_s) {
             self.buf.pop_front();
@@ -279,7 +291,13 @@ impl LiveScorer {
         let (cfg_wait, numbers) = (self.cfg.number_wait, &self.numbers);
         self.waiting.retain_mut(|e| {
             let Some(key) = e.shooter else { return false };
-            if let Some(&(n, read)) = numbers.get(&key) {
+            if t - e.t >= cfg_wait {
+                e.pending = false;
+                e.update = true;
+                out.push(e.clone());
+                return false;
+            }
+            if let Some(&(_, n, read, _)) = numbers.get(&key).filter(|v| v.0 == e.team) {
                 e.number = Some(n);
                 e.read = read;
                 e.pending = false;
@@ -287,7 +305,7 @@ impl LiveScorer {
                 out.push(e.clone());
                 return false;
             }
-            t - e.t < cfg_wait
+            true
         });
         for e in &self.waiting {
             if let Some(k) = e.shooter {
@@ -416,8 +434,8 @@ impl LiveScorer {
             e.basis = basis;
             e.shooter = Some(k);
             e.confidence = share;
-            match self.numbers.get(&k) {
-                Some(&(n, read)) => {
+            match self.numbers.get(&k).filter(|v| v.0 == team) {
+                Some(&(_, n, read, _)) => {
                     e.number = Some(n);
                     e.read = read;
                 }
@@ -682,6 +700,17 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_numbers_are_not_scorers() {
+        for (status, team, expected) in [("conflict", "home", None), ("candidate", "away", None), ("candidate", "home", Some(7u32))] {
+            let frame = json!({"t":1,"players":[{"id":1,"x":1,"y":1,"team":"home","jersey":7,
+                "identity":{"status":status,"source":"read","player":{"team":team,"number":7}}}]});
+            let snap = Snapshot::from_frame(&frame).unwrap();
+            assert_eq!(snap.players[0].number, expected);
+            assert_eq!(snap.players[0].read, expected.is_some());
+        }
+    }
+
+    #[test]
     fn field_goal_waits_for_the_number() {
         let mut s = scorer();
         for i in 0..20 {
@@ -694,6 +723,7 @@ mod tests {
         assert_eq!(ev.len(), 1);
         assert_eq!((ev[0].team, ev[0].shooter, ev[0].pending), (Team::Away, Some((7, 0)), true));
         assert_eq!(s.priority(), vec![(7, 0)]);
+        assert!(s.push_frame(Snapshot { t: 13.5, players: vec![pl(7, Team::Home, 3.0, 7.0, Some(99))], attempts: vec![], holder: None }).is_empty());
         let up = s.push_frame(Snapshot { t: 14.0, players: vec![pl(7, Team::Away, 3.0, 7.0, Some(24))], attempts: vec![], holder: None });
         assert_eq!(up.len(), 1);
         assert_eq!((up[0].sid, up[0].number, up[0].update), (ev[0].sid, Some(24), true));

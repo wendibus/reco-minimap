@@ -258,6 +258,19 @@ pub struct Minimap {
 }
 
 impl Minimap {
+    /// Seed the existing time-limited line-up inference before the first live frame.
+    /// This does not assign individual tracks or restrict subsequent OCR to starters.
+    pub fn seed_starters(&mut self, team: Team, starters: &[u8]) -> bool {
+        let roster = self.roster_for(team);
+        if team == Team::Unknown || starters.len() != self.cfg.tracker.max_per_team
+            || starters.is_empty() || starters.iter().enumerate()
+                .any(|(i, n)| !roster.contains(n) || starters[..i].contains(n)) {
+            return false;
+        }
+        for &n in starters { self.lineup.saw(team, n, 0.0); }
+        true
+    }
+
     pub fn new(cfg: Config, projector: Box<dyn Projector>) -> Self {
         let mut classifier = TeamClassifier::new(cfg.home_rgb, cfg.away_rgb);
         if let Some(r) = cfg.referee_rgb {

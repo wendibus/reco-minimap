@@ -1840,6 +1840,8 @@ fn cmd_live(o: &Opts, input: &str) {
     let ticker_mode = ticker.names.clone();
     let ticker_mode = ticker_mode.as_str();
     let mut live_score: Option<reco_minimap::tools::overlay::Score> = None;
+    let mut last_clock_seen: Option<f64> = None;
+    if scorer.is_some() { mm.guard_live_substitutions(); }
     // scoreboard and watermark of the `/scoreboard` page (`--overlay '<json>'`, completed by the interface)
     let overlay_cfg: serde_json::Value = o.s("overlay").and_then(|j| serde_json::from_str(j).ok()).unwrap_or(serde_json::Value::Null);
     let hub = Hub::with_ticker(serde_json::json!({"home": hex(draw_home), "away": hex(draw_away), "referee": "#000000", "hide_referees": o.has("hide-referees"), "ball": "#ff8c00", "floor": "#262c34", "linecolor": "#e1e4e8",
@@ -1959,6 +1961,14 @@ fn cmd_live(o: &Opts, input: &str) {
                 } else { ocr_stale+=1; }
             }
         }
+        let board_readings: Vec<reco_minimap::scoreboard::Reading> = match board_stream.as_mut() {
+            Some(bs) => bs.take_until(t_start(o) + t).into_iter().map(|mut r| { r.t -= t_start(o); r }).collect(),
+            None => board.as_mut().and_then(|b| b.push(&frame, t)).into_iter().collect(),
+        };
+        for r in &board_readings {
+            mm.observe_game_clock(r.t, r.clock);
+            if r.clock.is_some() { last_clock_seen = Some(r.t); }
+        }
         let state = mm.process(t, &dets);
         if numbers.is_some() {
             for (id, _, _) in bars.look(&mm, &frame, t, true) {
@@ -1986,10 +1996,6 @@ fn cmd_live(o: &Opts, input: &str) {
         log_scenes(&sc, &profile.id);
         // the stream's readings carry video time: the start plus the time since the live run began
         // (back to live time, like every other event of the run)
-        let board_readings: Vec<reco_minimap::scoreboard::Reading> = match board_stream.as_mut() {
-            Some(bs) => bs.take_until(t_start(o) + t).into_iter().map(|mut r| { r.t -= t_start(o); r }).collect(),
-            None => board.as_mut().and_then(|b| b.push(&frame, t)).into_iter().collect(),
-        };
         let board_reading = board_readings.last().copied();
         if let Some(d) = scenes.as_mut().and_then(|s| s.direction.as_mut()) {
             board_readings.iter().for_each(|r| d.note_period(r.period, r.t));
@@ -2021,6 +2027,7 @@ fn cmd_live(o: &Opts, input: &str) {
             }
             log_scores(&ev);
             let s = live_score.get_or_insert_with(Default::default);
+            if last_clock_seen.is_none_or(|last| t - last > 1.5) { s.clock = None; }
             // Late shooter updates refer to a past score, even after another basket.
             let (home_score, away_score) = sc.score();
             s.home = home_score.unwrap_or(s.home);

@@ -131,6 +131,7 @@ pub fn line_ups(frames: &[Value]) -> Option<Lineups> {
                     reads.push(Read { t, team: team_of(tm), number: n as u8 });
                 }
             }
+            if p["identity"]["status"] == "conflict" { continue; }
             let (team, Some(n)) = (team_of(p["team"].as_str().unwrap_or("")), p["jersey"].as_u64()) else { continue };
             if team == Team::Unknown || n > 99 || !(0.0..28.0).contains(&x) || !(0.0..15.0).contains(&y) {
                 continue;
@@ -139,11 +140,9 @@ pub fn line_ups(frames: &[Value]) -> Option<Lineups> {
             *time.entry((team, n as u8)).or_default() += dt;
         }
     }
-    // whoever was read clearly three times is in the squad
-    for r in &reads {
-        if reads.iter().filter(|q| q.team == r.team && q.number == r.number).count() >= 3 {
-            *time.entry((r.team, r.number)).or_default() += 5.0;
-        }
+    // Same OCR burst can arrive both in reads and attached to a player.
+    for key in independent_numbers(&reads) {
+        *time.entry(key).or_default() += 5.0;
     }
     // a squad the game was analysed with also holds players whose number was never read
     for (key, team) in [("home", Team::Home), ("away", Team::Away)] {
@@ -154,6 +153,19 @@ pub fn line_ups(frames: &[Value]) -> Option<Lineups> {
     let squads: Vec<(Team, u8)> = time.into_iter().filter(|(_, s)| *s >= 5.0).map(|(k, _)| k).collect();
     let l = lineups::find(&ph, &seen, &reads, &squads, PLACES);
     (!l.is_empty()).then_some(l)
+}
+
+fn independent_numbers(reads: &[Read]) -> Vec<(Team, u8)> {
+    let mut counts = HashMap::new();
+    for r in reads {
+        if r.team == Team::Unknown { continue; }
+        let (last, count) = counts.entry((r.team, r.number)).or_insert((f64::NEG_INFINITY, 0usize));
+        if r.t - *last >= 2.0 {
+            *last = r.t;
+            *count += 1;
+        }
+    }
+    counts.into_iter().filter_map(|(key, (_, count))| (count >= 3).then_some(key)).collect()
 }
 
 /// Playing time per team and jersey number. With a clock that was read: seconds of the game clock
@@ -358,14 +370,14 @@ pub fn box_score(profile: &SportProfile, frames: &[Value], att: &[Attempt], fixe
     };
     // the number of a dot without one at that moment: what it carried closest around it (a few
     // seconds, only players of the line-up)
-    let near_number = |id: u64, team: &str, t: f64| -> Option<u64> {
+    let near_number = |id: u64, segment: u64, team: &str, t: f64| -> Option<u64> {
         let on = playing(team, t)?;
         let i0 = frames.partition_point(|f| f["t"].as_f64().unwrap_or(0.0) < t - 12.0);
         let i1 = frames.partition_point(|f| f["t"].as_f64().unwrap_or(0.0) <= t + 8.0);
         let mut votes: HashMap<u64, f64> = HashMap::new();
         for f in &frames[i0..i1] {
             let dt = (f["t"].as_f64().unwrap_or(t) - (t - 2.0)).abs();
-            for p in f["players"].as_array().into_iter().flatten().filter(|p| p["id"].as_u64() == Some(id) && p["team"].as_str() == Some(team)) {
+            for p in f["players"].as_array().into_iter().flatten().filter(|p| p["id"].as_u64() == Some(id) && p["segment"].as_u64().unwrap_or(0) == segment && p["identity"]["status"] != "conflict" && p["state"] != "lost" && p["team"].as_str() == Some(team)) {
                 if let Some(n) = p["jersey"].as_u64().filter(|n| on.contains(n)) {
                     *votes.entry(n).or_default() += (-dt / 3.0).exp();
                 }
@@ -387,7 +399,7 @@ pub fn box_score(profile: &SportProfile, frames: &[Value], att: &[Attempt], fixe
     let mut made_list: Vec<Value> = Vec::new();
     for e in scores.iter().filter(|e| e.points > 0) {
         let team = team_key(e.team).to_string();
-        let auto = e.shooter.and_then(|(id, seg)| num_of((id as u64, seg as u64)).1).or(e.number.map(|n| n as u64)).or_else(|| near_number(e.shooter?.0 as u64, &team, e.t));
+        let auto = e.shooter.and_then(|(id, seg)| num_of((id as u64, seg as u64)).1).or(e.number.map(|n| n as u64)).or_else(|| near_number(e.shooter?.0 as u64, e.shooter?.1 as u64, &team, e.t));
         let auto = at_line.get(&e.sid).copied().unwrap_or(auto);
         // a pick on the phone during the game counts like a check by hand (a later check wins)
         let manual = e.basis == crate::live_score::Basis::Manual;
@@ -464,15 +476,26 @@ pub fn box_score(profile: &SportProfile, frames: &[Value], att: &[Attempt], fixe
         "shot3" => Some(2),
         _ => None,
     };
+    // One board change can explain only one attempt. Prefer a two-second delay for the
+    // compatible release before the change, allowing one second of skew.
+    let mut matched = vec![false; att.len()];
+    let mut changes: Vec<_> = scores.iter().filter(|e| slot(e.points).is_some()).collect();
+    changes.sort_by(|a, b| a.t.total_cmp(&b.t));
+    for e in changes {
+        let best = att.iter().enumerate().filter(|(i, a)| !matched[*i]
+            && team_key(e.team) == a.team && kinds(&a.kind) == slot(e.points)
+            && (-1.0..=12.0).contains(&(e.t - a.t)))
+            .min_by(|(_, a), (_, b)| ((e.t - a.t) - 2.0).abs().total_cmp(&((e.t - b.t) - 2.0).abs()));
+        if let Some((i, _)) = best { matched[i] = true; }
+    }
     let mut seen = 0usize;
-    for a in att {
+    for (index, a) in att.iter().enumerate() {
         let Some(k) = kinds(&a.kind) else { continue };
         if a.team != "home" && a.team != "away" {
             continue;
         }
         seen += 1;
-        let made = scores.iter().any(|e| team_key(e.team) == a.team && e.points > 0 && e.t >= a.t - 1.0 && e.t <= a.t + 12.0);
-        if made {
+        if matched[index] {
             continue;
         }
         // like the baskets: no names for shots from the field
@@ -811,6 +834,13 @@ mod tests {
     use super::*;
     use crate::geom::Vec2;
 
+    #[test]
+    fn one_burst_is_not_three_reads() {
+        let read = |t| Read { team: Team::Home, number: 7, t };
+        assert!(independent_numbers(&[read(0.0), read(0.0), read(0.1)]).is_empty());
+        assert_eq!(independent_numbers(&[read(0.0), read(2.0), read(4.0)]), vec![(Team::Home, 7)]);
+    }
+
     fn pl(id: u64, seg: u64, team: &str, num: Option<u64>) -> Value {
         json!({"id": id, "segment": seg, "team": team, "state": "visible", "jersey": num, "identity": {"status": "unknown", "player": null}})
     }
@@ -887,6 +917,7 @@ mod tests {
             let shot = |kind: &str, team: &str, actor: u64, x: f64| json!({"type": "scene", "phase": "attempt", "kind": kind, "team": team, "side": if x > 14.0 { "r" } else { "l" }, "x": x, "y": 7.5, "confidence": 0.6, "t": t, "actor": actor});
             match i {
                 20 => ev.push(shot("shot3", "away", 2, 20.0)), // missed: no away points after it
+                24 => ev.push(shot("shot2", "home", 1, 24.0)),
                 36 => ev.push(shot("shot2", "home", 1, 24.0)),
                 76 => ev.push(shot("shot3", "away", 2, 8.0)),
                 _ => {}
@@ -907,6 +938,7 @@ mod tests {
         assert_eq!(home["on_court"], json!({"for": 2, "against": 3, "plus_minus": -1}));
         let away = &b["away"][0];
         assert_eq!((away["number"].as_u64(), away["points"].as_i64()), (Some(4), Some(0)));
+        assert_eq!(b["without_number"]["home"]["missed"]["two"], 1);
         assert_eq!(b["without_number"]["away"]["missed"]["three"], 1);
         // checked by hand they count for the player
         let fixes = ScoreFixes::from([(("home".to_string(), 22), Some(11))]);

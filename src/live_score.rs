@@ -439,7 +439,7 @@ impl LiveScorer {
     }
 
     fn clock_at(&self, t: f64) -> Option<u32> {
-        self.clocks.iter().rev().find(|c| c.0 <= t + 0.01).or(self.clocks.back()).map(|c| c.1)
+        self.clocks.iter().rev().find(|c| c.0 <= t + 0.01 && t - c.0 <= 1.5).map(|c| c.1)
     }
 
     fn attribute(&mut self, team: Team, from: u32, to: u32, t: f64) -> ScoreEvent {
@@ -746,6 +746,16 @@ mod tests {
             sc.push_frame(Snapshot { t, players: vec![player], ..Default::default() });
             assert_eq!(sc.numbers.contains_key(&(7, seg)), accepted);
         }
+    }
+
+    #[test]
+    fn score_clock_does_not_cross_occlusions() {
+        let mut sc = scorer();
+        sc.clocks.extend([(1.0, 120), (9.0, 113)]);
+        assert_eq!(sc.clock_at(0.0), None);
+        assert_eq!(sc.clock_at(1.5), Some(120));
+        assert_eq!(sc.clock_at(5.0), None);
+        assert_eq!(sc.clock_at(9.0), Some(113));
     }
 
     #[test]

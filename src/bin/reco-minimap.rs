@@ -1793,6 +1793,17 @@ fn cmd_live(o: &Opts, input: &str) {
     use reco_minimap::tools::async_ocr::{BackgroundOcr, Identity, Job};
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
+    // Secondary analytics only: reco camera owns stitching, framing and encoding.
+    let shared = o.has("jetson-shared");
+    let analysis_hz = o.f("analysis-fps", 8.0);
+    let board_hz = o.f("board-fps", if shared { 4.0 } else { 2.0 });
+    if shared && (!(1.0..=60.0).contains(&analysis_hz) || !(1.0..=analysis_hz).contains(&board_hz)) {
+        fail::<()>("--jetson-shared: 1 <= --board-fps <= --analysis-fps <= 60");
+    }
+    let mut last_analysis: Option<Instant> = None;
+    let mut next_board = f64::NEG_INFINITY;
+    let mut load_ratio = 0.0f64;
+    let mut limited = false;
     let info = open_info(o, input);
     if info.w == 0 {
         fail::<()>(trs!("--size WxH angeben, z.B. --size 1920x1080 (Live-Quellen werden nicht vorab geprüft)", "pass --size WxH, e.g. --size 1920x1080 (live sources are not probed beforehand)", "indiquer --size LxH, p. ex. --size 1920x1080 (les sources en direct ne sont pas analysées au préalable)", "indica --size AnxAl, p. ej. --size 1920x1080 (las fuentes en directo no se analizan antes)"));
@@ -1818,12 +1829,12 @@ fn cmd_live(o: &Opts, input: &str) {
     // gets its own small ffmpeg stream of the board region (as `run`): every frame of the board, not only
     // the few analysed ones. A camera can be opened once only, there the analysed frames are read.
     let board_cfg = o.s("scoreboard").map(|p| reco_minimap::tools::scoreboard::load(p).unwrap_or_else(|e| fail(e)));
-    let own_stream = !o.has("board-in-frames") && (std::path::Path::new(input).is_file() || ["http://", "https://", "rtsp://", "rtmp://", "srt://", "udp://"].iter().any(|p| input.starts_with(p)));
+    let own_stream = !shared && !o.has("board-in-frames") && (std::path::Path::new(input).is_file() || ["http://", "https://", "rtsp://", "rtmp://", "srt://", "udp://"].iter().any(|p| input.starts_with(p)));
     let mut board_stream = board_cfg.as_ref().filter(|_| own_stream).and_then(|cfg| match reco_minimap::tools::scoreboard::Stream::start(input, &info, cfg, t_start(o), t_duration(o)) {
         Ok(s) => Some(s),
         Err(e) => { eprintln!("{}", tr!("Anzeigetafel: eigener Strom nicht möglich ({e}), lese aus den analysierten Bildern", "Scoreboard: no stream of its own ({e}), reading the analysed frames", "Tableau d'affichage : pas de flux propre ({e}), lecture des images analysées", "Marcador: sin flujo propio ({e}), se leen las imágenes analizadas")); None }
     });
-    let mut board = board_cfg.as_ref().filter(|_| board_stream.is_none()).map(|cfg| reco_minimap::tools::scoreboard::FrameBoard::new(cfg, info.w as usize, info.h as usize, o.f("board-fps", 2.0)));
+    let mut board = board_cfg.as_ref().filter(|_| board_stream.is_none()).map(|cfg| reco_minimap::tools::scoreboard::FrameBoard::new(cfg, info.w as usize, info.h as usize, board_hz));
     let mut scorer = board_cfg.as_ref().filter(|_| profile.id == "basketball" && profile.goals.len() == 2).map(|_| reco_minimap::live_score::LiveScorer::broadcast([profile.goals[0], profile.goals[1]]));
     let mut scenes = o.has("scenes").then(|| { let mut d = SceneDetector::new(profile.clone()); d.direction = direction_opt(o); d });
     let pick_roster = (mcfg.roster_home.iter().map(|&n| n as u64).collect::<Vec<_>>(), mcfg.roster_away.iter().map(|&n| n as u64).collect::<Vec<_>>());
@@ -1928,6 +1939,13 @@ fn cmd_live(o: &Opts, input: &str) {
             eprintln!("{}", trs!("\nLive-Modus beendet.", "\nLive mode stopped.", "\nMode direct arrêté.", "\nModo en directo detenido."));
             return;
         }
+        // Sleep before taking the latest slot, never while holding its mutex.
+        if shared {
+            if let Some(last) = last_analysis {
+                let remaining = 1.0 / analysis_hz - last.elapsed().as_secs_f64();
+                if remaining > 0.0 { std::thread::sleep(std::time::Duration::from_secs_f64(remaining)); }
+            }
+        }
         let (arrival, mut frame) = {
             let mut g = latest.slot.lock().unwrap();
             loop {
@@ -1941,8 +1959,10 @@ fn cmd_live(o: &Opts, input: &str) {
                 g = latest.cv.wait_timeout(g, std::time::Duration::from_millis(500)).unwrap().0;
             }
         };
+        let started = Instant::now();
+        last_analysis = Some(started);
         let t = arrival.duration_since(t0).as_secs_f64();
-        let selection = if o.has("adaptive-live") {
+        let selection = if shared || o.has("adaptive-live") {
             search.select(t, &tiles, info.w, info.h, o.u("ball-search-tiles",4))
         } else {
             reco_minimap::search::SearchPlan { indices:(0..tiles.len()).collect(), full_sweep:true, recovery_tiles:0, coasting_targets:0 }
@@ -1954,7 +1974,7 @@ fn cmd_live(o: &Opts, input: &str) {
         let inference_start = Instant::now();
         let mut dets = model.detect(&frame, &selected).unwrap_or_else(|e| fail(e));
         let inference_ms = inference_start.elapsed().as_secs_f64()*1000.0;
-        if o.has("adaptive-live") { search.observe(t,&dets); }
+        if shared || o.has("adaptive-live") { search.observe(t,&dets); }
         for d in dets.iter_mut().filter(|d| d.class == Class::Player) {
             d.color = if shirt_match { frame.torso_color_matching(d, torso, &shirts) } else { frame.torso_color_in(d, torso) };
         }
@@ -1970,7 +1990,14 @@ fn cmd_live(o: &Opts, input: &str) {
         }
         let board_readings: Vec<reco_minimap::scoreboard::Reading> = match board_stream.as_mut() {
             Some(bs) => bs.take_until(t_start(o) + t).into_iter().map(|mut r| { r.t -= t_start(o); r }).collect(),
-            None => board.as_mut().and_then(|b| b.push(&frame, t)).into_iter().collect(),
+            None if shared && t + 1e-6 < next_board => Vec::new(),
+            None => {
+                if shared {
+                    let step = 1.0 / board_hz;
+                    next_board = if next_board < t - step { t + step } else { next_board + step };
+                }
+                board.as_mut().and_then(|b| b.push(&frame, t)).into_iter().collect()
+            }
         };
         for r in &board_readings {
             mm.observe_game_clock(r.t, r.clock);
@@ -1985,13 +2012,15 @@ fn cmd_live(o: &Opts, input: &str) {
             }
         }
         if let Some(nm) = numbers.as_mut() {
-            if nm.ready() && t-last_ocr >= ocr_interval {
+            let interval = if limited { ocr_interval.max(4.0) } else { ocr_interval };
+            if nm.ready() && t-last_ocr >= interval {
                 let mut candidates: Vec<_>=mm.tracker().tracks().iter().filter(|tr|!tr.referee && tr.state==reco_minimap::tracker::TrackState::Visible && (tr.last_seen-t).abs()<1e-6)
                     .filter_map(|tr|tr.bbox.map(|bb|(tr,bb))).filter(|(_,bb)|bb.h*frame.h as f32>=nm.min_h).collect();
                 // the candidates of a recent score first, then tracks without a number, larger first
                 let prio=scorer.as_ref().map(|s|s.priority()).unwrap_or_default();
                 candidates.sort_by(|(a,ab),(b,bb)|(!prio.contains(&(a.id,a.segment))).cmp(&!prio.contains(&(b.id,b.segment))).then(a.confirmed.is_some().cmp(&b.confirmed.is_some())).then(bb.h.total_cmp(&ab.h)));
-                let jobs=candidates.into_iter().take(nm.max_reads).filter_map(|(tr,bb)| {
+                let cap = if limited { 1 } else if shared { 3 } else { nm.max_reads };
+                let jobs=candidates.into_iter().take(nm.max_reads.min(cap)).filter_map(|(tr,bb)| {
                     let (x0,y0,x1,y1)=ocr::torso_rect(&frame,&bb);
                     let (w,h,rgb)=frame.crop_rgb(x0,y0,x1,y1);
                     (w>=6 && h>=6).then_some(Job{identity:Identity{id:tr.id,segment:tr.segment,team:tr.team,observed_at:t},crop:ocr::Crop{w,h,rgb},thorough:prio.contains(&(tr.id,tr.segment))})
@@ -2073,6 +2102,12 @@ fn cmd_live(o: &Opts, input: &str) {
         if let Some(s) = live_score {
             v["score"] = serde_json::json!({"home": s.home, "away": s.away, "period": s.period, "clock": s.clock});
         }
+        if shared {
+            v["performance"]["shared"] = serde_json::json!({
+                "analysis_fps_limit":analysis_hz, "board_fps_limit":board_hz,
+                "previous_work_ratio":load_ratio, "ocr_limited":limited
+            });
+        }
         let line = v.to_string();
         if let Some(j) = jsonl.as_mut() {
             let _ = writeln!(j, "{line}");
@@ -2085,6 +2120,12 @@ fn cmd_live(o: &Opts, input: &str) {
             }
         }
         hub.publish(line);
+        if shared {
+            // Local analysis wall time only. This is not GPU or encoder telemetry.
+            load_ratio = 0.8 * load_ratio + 0.2 * started.elapsed().as_secs_f64() * analysis_hz;
+            if load_ratio > 0.85 { limited = true; }
+            if load_ratio < 0.60 { limited = false; }
+        }
         n += 1;
         sum_age += age_ms as f32;
         if last_report.elapsed().as_secs_f32() > 3.0 {

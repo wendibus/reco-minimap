@@ -1279,10 +1279,10 @@ fn cmd_stats(o: &Opts, path: &str) {
         let profile = o.s("court").map(|p| load_court(p).1).unwrap_or_else(SportProfile::basketball);
         let txt = std::fs::read_to_string(path).unwrap_or_else(|e| fail(format!("{path}: {e}")));
         let mut frames: Vec<serde_json::Value> = txt.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
-        let filled = (profile.id == "basketball").then(|| basketball_history::resolve(&mut frames));
+        let filled = (profile.id == "basketball").then(|| (basketball_history::resolve(&mut frames), deferred_numbers::restore(&mut frames)));
         let mut r = reco_minimap::tools::stats::report_with(&profile, &frames, direction_opt(o));
-        if let Some(count) = filled {
-            r["identity_backfill"] = serde_json::json!({"player_frames":count,"window_seconds":20});
+        if let Some((count, deferred)) = filled {
+            r["identity_backfill"] = serde_json::json!({"player_frames":count,"window_seconds":20,"deferred_lineup_votes":deferred});
         }
         if let Some(p) = o.s("report") {
             add_match_report(&mut r, p, &frames, &profile);
@@ -1783,7 +1783,7 @@ fn numbers_summary(nm: &Numbers, mm: &Minimap) {
 // ---------------------------------------------------------------- live
 
 struct Latest {
-    slot: std::sync::Mutex<Option<(Instant, Frame)>>,
+    slot: std::sync::Mutex<Option<(Instant, Frame, Option<reco_feed::Batch>)>>,
     cv: std::sync::Condvar,
     eof: std::sync::atomic::AtomicBool,
     dropped: std::sync::atomic::AtomicU64,
@@ -1794,7 +1794,8 @@ fn cmd_live(o: &Opts, input: &str) {
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
     // Secondary analytics only: reco camera owns stitching, framing and encoding.
-    let shared = o.has("jetson-shared");
+    let feed = o.has("reco-feed");
+    let shared = feed || o.has("jetson-shared");
     let analysis_hz = o.f("analysis-fps", 8.0);
     let board_hz = o.f("board-fps", if shared { 4.0 } else { 2.0 });
     if shared && (!(1.0..=60.0).contains(&analysis_hz) || !(1.0..=analysis_hz).contains(&board_hz)) {
@@ -1804,15 +1805,20 @@ fn cmd_live(o: &Opts, input: &str) {
     let mut next_board = f64::NEG_INFINITY;
     let mut load_ratio = 0.0f64;
     let mut limited = false;
-    let info = open_info(o, input);
+    let info = if feed { VideoInfo{w:320,h:128,fps:analysis_hz,duration:None} } else {open_info(o, input)};
     if info.w == 0 {
         fail::<()>(trs!("--size WxH angeben, z.B. --size 1920x1080 (Live-Quellen werden nicht vorab geprüft)", "pass --size WxH, e.g. --size 1920x1080 (live sources are not probed beforehand)", "indiquer --size LxH, p. ex. --size 1920x1080 (les sources en direct ne sont pas analysées au préalable)", "indica --size AnxAl, p. ej. --size 1920x1080 (las fuentes en directo no se analizan antes)"));
     }
-    let mut model = load_model(o);
-    model.cfg.thr_player = thr_players(o).0;
-    let tiles = plan(o, &info);
+    let mut model = (!feed).then(|| load_model(o));
+    if let Some(m) = &mut model { m.cfg.thr_player = thr_players(o).0; }
+    let tiles = if feed {Vec::new()} else {plan(o,&info)};
     let (cal, profile) = load_court(o.s("court").unwrap_or_else(|| fail(trs!("--court court.json fehlt", "--court court.json is missing", "--court court.json manquant", "falta --court court.json"))));
     let projector = cal.projector().unwrap_or_else(|| fail(trs!("court.json: Homographie nicht lösbar", "court.json: the homography cannot be solved", "court.json : l'homographie ne peut pas être résolue", "court.json: no se puede resolver la homografía")));
+    let projector = reco_feed::Dual(projector, feed.then(|| {
+        let (right, sport) = load_court(o.s("court-right").unwrap_or_else(||fail("--court-right required")));
+        if sport.id != profile.id { fail::<()>("camera sports differ"); }
+        right.projector().unwrap_or_else(||fail("invalid right calibration"))
+    }));
     let teams = read_teams(o);
     let (home, away) = (teams.home, teams.away);
     // shirt colours the torso sample may snap to (teams, and the referees' if given)
@@ -1829,6 +1835,8 @@ fn cmd_live(o: &Opts, input: &str) {
     // gets its own small ffmpeg stream of the board region (as `run`): every frame of the board, not only
     // the few analysed ones. A camera can be opened once only, there the analysed frames are read.
     let board_cfg = o.s("scoreboard").map(|p| reco_minimap::tools::scoreboard::load(p).unwrap_or_else(|e| fail(e)));
+    let mut shot_reader = board_cfg.as_ref().filter(|_|feed)
+        .and_then(|cfg|cfg.shot_clock.clone().map(|shot| reco_feed::Shot::new(shot,cfg.frame)));
     let own_stream = !shared && !o.has("board-in-frames") && (std::path::Path::new(input).is_file() || ["http://", "https://", "rtsp://", "rtmp://", "srt://", "udp://"].iter().any(|p| input.starts_with(p)));
     let mut board_stream = board_cfg.as_ref().filter(|_| own_stream).and_then(|cfg| match reco_minimap::tools::scoreboard::Stream::start(input, &info, cfg, t_start(o), t_duration(o)) {
         Ok(s) => Some(s),
@@ -1907,18 +1915,18 @@ fn cmd_live(o: &Opts, input: &str) {
     eprintln!("{}", tr!("  Zum Testen im Browser: http://{addr}/?floor=1&debug=1      Daten: http://{addr}/state.json\n", "  To test in a browser: http://{addr}/?floor=1&debug=1      data: http://{addr}/state.json\n", "  Pour tester dans un navigateur : http://{addr}/?floor=1&debug=1      données : http://{addr}/state.json\n", "  Para probar en un navegador: http://{addr}/?floor=1&debug=1      datos: http://{addr}/state.json\n"));
 
     let mut jsonl = o.s("json").map(|p| std::io::BufWriter::new(std::fs::File::create(p).unwrap_or_else(|e| fail(format!("{p}: {e}")))));
-    let reader = FrameReader::open_with(input, &info, t_start(o), t_duration(o), 1, true, o.has("realtime"), &o.s("in-args").map(|a| a.split_whitespace().map(|x| x.to_string()).collect::<Vec<_>>()).unwrap_or_default()).unwrap_or_else(|e| fail(e));
+    let reader = (!feed).then(|| FrameReader::open_with(input, &info, t_start(o), t_duration(o), 1, true, o.has("realtime"), &o.s("in-args").map(|a| a.split_whitespace().map(|x| x.to_string()).collect::<Vec<_>>()).unwrap_or_default()).unwrap_or_else(|e| fail(e)));
     // Set the clock before the producer starts, so its first arrival never
     // precedes the origin. Queue capacity remains exactly one newest frame.
     let t0 = Instant::now();
     let latest = Arc::new(Latest { slot: Default::default(), cv: Default::default(), eof: Default::default(), dropped: Default::default() });
-    {
+    if let Some(reader) = reader {
         let latest = latest.clone();
         std::thread::spawn(move || {
             let mut reader = reader;
             while let Some(f) = reader.next() {
                 let mut g = latest.slot.lock().unwrap();
-                if g.replace((Instant::now(), f)).is_some() {
+                if g.replace((Instant::now(), f, None)).is_some() {
                     latest.dropped.fetch_add(1, Ordering::Relaxed); // detector too slow: keep only the newest frame
                 }
                 latest.cv.notify_one();
@@ -1926,9 +1934,12 @@ fn cmd_live(o: &Opts, input: &str) {
             latest.eof.store(true, Ordering::SeqCst);
             latest.cv.notify_all();
         });
-    }
+    } else { reco_feed::listen(input, projector, latest.clone()); }
 
     let mut search = reco_minimap::search::MotionSearch::new(o.f("sweep-secs",2.0));
+    let mut backlog = deferred_numbers::Backlog::default();
+    let mut deferred_batch = false;
+    let mut last_deferred = f64::NEG_INFINITY;
     let mut last_ocr = f64::NEG_INFINITY;
     let (mut ocr_applied,mut ocr_stale,mut ocr_errors)=(0usize,0usize,0usize);
     let ocr_interval = o.f("ocr-secs",2.0);
@@ -1946,7 +1957,7 @@ fn cmd_live(o: &Opts, input: &str) {
                 if remaining > 0.0 { std::thread::sleep(std::time::Duration::from_secs_f64(remaining)); }
             }
         }
-        let (arrival, mut frame) = {
+        let (arrival, mut frame, mut batch) = {
             let mut g = latest.slot.lock().unwrap();
             loop {
                 if let Some(x) = g.take() {
@@ -1961,8 +1972,8 @@ fn cmd_live(o: &Opts, input: &str) {
         };
         let started = Instant::now();
         last_analysis = Some(started);
-        let t = arrival.duration_since(t0).as_secs_f64();
-        let selection = if shared || o.has("adaptive-live") {
+        let t = batch.as_ref().map(|b|b.t).unwrap_or_else(||arrival.duration_since(t0).as_secs_f64());
+        let selection = if feed { reco_minimap::search::SearchPlan {indices:vec![],full_sweep:false,recovery_tiles:0,coasting_targets:0} } else if shared || o.has("adaptive-live") {
             search.select(t, &tiles, info.w, info.h, o.u("ball-search-tiles",4))
         } else {
             reco_minimap::search::SearchPlan { indices:(0..tiles.len()).collect(), full_sweep:true, recovery_tiles:0, coasting_targets:0 }
@@ -1972,17 +1983,34 @@ fn cmd_live(o: &Opts, input: &str) {
         let indices=selection.indices;
         let selected: Vec<_> = indices.iter().map(|&i|tiles[i]).collect();
         let inference_start = Instant::now();
-        let mut dets = model.detect(&frame, &selected).unwrap_or_else(|e| fail(e));
+        let mut dets = match &mut batch {
+            Some(b) => std::mem::take(&mut b.dets),
+            None => model.as_mut().unwrap().detect(&frame, &selected).unwrap_or_else(|e| fail(e)),
+        };
         let inference_ms = inference_start.elapsed().as_secs_f64()*1000.0;
-        if shared || o.has("adaptive-live") { search.observe(t,&dets); }
-        for d in dets.iter_mut().filter(|d| d.class == Class::Player) {
+        if !feed && (shared || o.has("adaptive-live")) { search.observe(t,&dets); }
+        for d in dets.iter_mut().filter(|d| !feed && d.class == Class::Player) {
             d.color = if shirt_match { frame.torso_color_matching(d, torso, &shirts) } else { frame.torso_color_in(d, torso) };
         }
         // Apply completed OCR before building this frame's public identity state.
         // No mutable tracker references are sent to the worker.
+        let mut deferred_events = Vec::new();
         if let Some(result)=numbers.as_mut().and_then(|nm|nm.poll()) {
             ocr_errors+=result.errors;
+            let historical = std::mem::take(&mut deferred_batch);
             for (key,reading) in result.readings {
+                if historical {
+                    let roster=mm.roster_for_track(key.team,false);
+                    if !roster.is_empty() {
+                        if let Some((n,confidence))=ctc_roster(&reading.probs,reading.steps,&roster) {
+                            deferred_events.push(serde_json::json!({"type":"deferred_ocr","t":t,
+                                "observed_at":key.observed_at,"delay_s":t-key.observed_at,
+                                "id":key.id,"segment":key.segment,"number":n,"confidence":confidence,
+                                "team":if key.team==Team::Home {"home"} else {"away"},"provisional":true}));
+                        }
+                    }
+                    continue;
+                }
                 if mm.tracker().tracks().iter().any(|tr|key.matches(tr,t)) {
                     if mm.add_number_probs(key.id,&reading.probs,reading.steps).is_some() { ocr_applied+=1; }
                 } else { ocr_stale+=1; }
@@ -1990,6 +2018,7 @@ fn cmd_live(o: &Opts, input: &str) {
         }
         let board_readings: Vec<reco_minimap::scoreboard::Reading> = match board_stream.as_mut() {
             Some(bs) => bs.take_until(t_start(o) + t).into_iter().map(|mut r| { r.t -= t_start(o); r }).collect(),
+            None if batch.as_ref().is_some_and(|b| b.flags & 1 == 0) => Vec::new(),
             None if shared && t + 1e-6 < next_board => Vec::new(),
             None => {
                 if shared {
@@ -2000,32 +2029,52 @@ fn cmd_live(o: &Opts, input: &str) {
             }
         };
         for r in &board_readings {
+            backlog.note(r.t,r.clock);
             mm.observe_game_clock(r.t, r.clock);
             minutes.clock(r.t, r.clock, r.period);
             if r.clock.is_some() { last_clock_seen = Some(r.t); }
         }
         let state = mm.process(t, &dets);
-        if numbers.is_some() {
+        if !feed && numbers.is_some() {
             for (id, _, _) in bars.look(&mm, &frame, t, true) {
                 let r = ocr::eleven();
                 if mm.add_number_probs(id, &r.probs, r.steps).is_some() { ocr_applied += 1; }
             }
         }
         if let Some(nm) = numbers.as_mut() {
+            backlog.expire(t);
+            let catchup = feed && !limited && backlog.paused(t);
             let interval = if limited { ocr_interval.max(4.0) } else { ocr_interval };
             if nm.ready() && t-last_ocr >= interval {
                 let mut candidates: Vec<_>=mm.tracker().tracks().iter().filter(|tr|!tr.referee && tr.state==reco_minimap::tracker::TrackState::Visible && (tr.last_seen-t).abs()<1e-6)
-                    .filter_map(|tr|tr.bbox.map(|bb|(tr,bb))).filter(|(_,bb)|bb.h*frame.h as f32>=nm.min_h).collect();
+                    .filter_map(|tr|tr.bbox.map(|bb|(tr,bb))).filter(|(_,bb)|match &batch { Some(b)=>b.crop(bb).is_some_and(|(_,h)|h>=nm.min_h), None=>bb.h*frame.h as f32>=nm.min_h }).collect();
                 // the candidates of a recent score first, then tracks without a number, larger first
                 let prio=scorer.as_ref().map(|s|s.priority()).unwrap_or_default();
                 candidates.sort_by(|(a,ab),(b,bb)|(!prio.contains(&(a.id,a.segment))).cmp(&!prio.contains(&(b.id,b.segment))).then(a.confirmed.is_some().cmp(&b.confirmed.is_some())).then(bb.h.total_cmp(&ab.h)));
                 let cap = if limited { 1 } else if shared { 3 } else { nm.max_reads };
-                let jobs=candidates.into_iter().take(nm.max_reads.min(cap)).filter_map(|(tr,bb)| {
-                    let (x0,y0,x1,y1)=ocr::torso_rect(&frame,&bb);
-                    let (w,h,rgb)=frame.crop_rgb(x0,y0,x1,y1);
+                let limit=nm.max_reads.min(cap);
+                let mut jobs: Vec<_>=candidates.into_iter().take(if feed {14} else {limit}).filter_map(|(tr,bb)| {
+                    let (image, rect) = match &batch {
+                        Some(b) => (b.crop(&bb)?.0, reco_minimap::tracker::BBox{cx:0.5,cy:0.5,w:1.,h:1.}),
+                        None => (&frame,bb),
+                    };
+                    let (x0,y0,x1,y1)=ocr::torso_rect(image,&rect);
+                    let (w,h,rgb)=image.crop_rgb(x0,y0,x1,y1);
                     (w>=6 && h>=6).then_some(Job{identity:Identity{id:tr.id,segment:tr.segment,team:tr.team,observed_at:t},crop:ocr::Crop{w,h,rgb},thorough:prio.contains(&(tr.id,tr.segment))})
                 }).collect();
+                if jobs.len()>limit {
+                    for j in jobs.drain(limit..) {
+                        if !backlog.paused(t) && mm.tracker().tracks().iter().any(|tr|tr.id==j.identity.id && tr.confirmed.is_none()) {
+                            backlog.keep(j);
+                        }
+                    }
+                }
                 if nm.submit(jobs) { last_ocr=t; }
+            }
+            if catchup && nm.ready() && t-last_deferred>=0.25 && backlog.len()>0 {
+                let jobs=backlog.pop(nm.max_reads.min(2));
+                deferred_batch=nm.submit(jobs);
+                if deferred_batch { last_deferred=t; }
             }
         }
         log_events(&state.events);
@@ -2037,9 +2086,16 @@ fn cmd_live(o: &Opts, input: &str) {
         if let Some(d) = scenes.as_mut().and_then(|s| s.direction.as_mut()) {
             board_readings.iter().for_each(|r| d.note_period(r.period, r.t));
         }
+        let shot = shot_reader.as_mut().filter(|_|batch.as_ref().is_some_and(|b|b.flags & 2 != 0))
+            .and_then(|reader|reader.push(t,&frame));
         frame.rgb = Vec::new(); // free the big buffer early
         let age_ms = arrival.elapsed().as_secs_f64() * 1000.0;
         let mut v = state_json_with(&state, &sc);
+        if feed {
+            v["backlog"]=serde_json::json!({"queued":backlog.len(),"dropped":backlog.dropped,
+                "clock_stopped":backlog.paused(t),"processing":deferred_batch});
+            if let Some(events)=v["events"].as_array_mut() {events.extend(deferred_events);}
+        }
         if profile.id == "basketball" && numbers.is_some() {
             let patches = identity_history.observe(&v);
             if let Some(events) = v["events"].as_array_mut() {
@@ -2051,10 +2107,23 @@ fn cmd_live(o: &Opts, input: &str) {
         }
         v["age_ms"] = serde_json::json!((age_ms * 10.0).round() / 10.0);
         v["ocr"] = serde_json::json!({"background":numbers.is_some(),"pending":numbers.as_ref().map(|n|!n.ready()).unwrap_or(false),"applied":ocr_applied,"stale":ocr_stale,"errors":ocr_errors});
-        v["performance"] = serde_json::json!({"tiles":selected.len(),"total_tiles":tiles.len(),"full_sweep":full_sweep,"inference_ms":inference_ms,"dropped_frames":latest.dropped.load(Ordering::Relaxed),"queue_capacity":1,"age_scope":"decoded_frame_to_result","recovery_tiles":recovery_tiles,"workers":model.workers(),
+        v["performance"] = serde_json::json!({"tiles":selected.len(),"total_tiles":tiles.len(),"full_sweep":full_sweep,"inference_ms":inference_ms,"dropped_frames":latest.dropped.load(Ordering::Relaxed),"queue_capacity":1,"age_scope":"decoded_frame_to_result","recovery_tiles":recovery_tiles,"workers":model.as_ref().map(|m|m.workers()).unwrap_or(0),"reco_feed":feed,"crop_flags":batch.as_ref().map(|b|b.flags),
             "detected_players":dets.iter().filter(|d|d.class==Class::Player).count(),"coasting_targets":selection.coasting_targets,"detected_balls":dets.iter().filter(|d|d.class==Class::Ball).count()});
         if let Some(r) = board_reading.as_ref() {
             v["scoreboard"] = reco_minimap::tools::scoreboard::reading_json(r);
+        }
+        if feed {
+            if let Some((at,value)) = shot {
+                v["shot_clock"] = serde_json::json!({"t":at,"value":value});
+            }
+            for r in &board_readings {
+                let mut event = reco_minimap::tools::scoreboard::reading_json(r);
+                if shot_reader.is_some() {
+                    event["shot_clock"] = serde_json::json!(shot.and_then(|(_,n)| n));
+                    event["shot_clock_t"] = serde_json::json!(shot.map(|(at,_)|at));
+                }
+                if let Some(events) = v["events"].as_array_mut() { events.push(event); }
+            }
         }
         // what the `/scoreboard` page shows: the scorer's score (or the board's), period and clock
         for r in &board_readings {
@@ -3303,3 +3372,9 @@ mod basketball_minutes;
 
 #[path = "basketball/history.rs"]
 mod basketball_history;
+
+#[path = "basketball/reco_feed.rs"]
+mod reco_feed;
+
+#[path = "basketball/deferred.rs"]
+mod deferred_numbers;

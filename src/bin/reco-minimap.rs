@@ -1824,6 +1824,15 @@ fn cmd_live(o: &Opts, input: &str) {
     let mut scenes = o.has("scenes").then(|| { let mut d = SceneDetector::new(profile.clone()); d.direction = direction_opt(o); d });
     let pick_roster = (mcfg.roster_home.iter().map(|&n| n as u64).collect::<Vec<_>>(), mcfg.roster_away.iter().map(|&n| n as u64).collect::<Vec<_>>());
     let mut mm = Minimap::new(mcfg, Box::new(projector));
+    for (flag, team) in [("starters-home", Team::Home), ("starters-away", Team::Away)] {
+        if let Some(raw) = o.s(flag) {
+            let starters = raw.split(',').map(|s| s.trim().parse::<u8>()).collect::<Result<Vec<_>, _>>();
+            if profile.id != "basketball" || !o.has("numbers") ||
+                !starters.is_ok_and(|ns| ns.len() == 5 && mm.seed_starters(team, &ns)) {
+                fail::<()>(format!("--{flag}: basketball, --numbers, 5 distinct roster numbers (e.g. 4,7,9,11,15)"));
+            }
+        }
+    }
 
     let draw_home = o.s("draw-home").and_then(parse_hex).unwrap_or(home);
     let draw_away = o.s("draw-away").and_then(parse_hex).unwrap_or(away);

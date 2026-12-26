@@ -240,6 +240,9 @@ impl ScoreEvent {
 }
 
 pub struct LiveScorer {
+    // Live broadcast only. Track persistence is not an independent OCR read.
+    stable_only: bool,
+    runs: HashMap<(u32, u32), (Team, u32, f64, f64, usize)>,
     cfg: ScorerCfg,
     baskets: [Vec2; 2],
     buf: VecDeque<Snapshot>,
@@ -262,7 +265,17 @@ pub struct LiveScorer {
 impl LiveScorer {
     /// `baskets`: the two basket centres in field coordinates (`SportProfile::goals`).
     pub fn new(baskets: [Vec2; 2], cfg: ScorerCfg) -> Self {
-        Self { cfg, baskets, buf: VecDeque::new(), raw: VecDeque::new(), last_fit: f64::NEG_INFINITY, reported: Vec::new(), current: [None, None], clocks: VecDeque::new(), next_sid: 0, waiting: Vec::new(), prio: HashMap::new(), numbers: HashMap::new() }
+        Self { stable_only: false, runs: HashMap::new(), cfg, baskets, buf: VecDeque::new(), raw: VecDeque::new(), last_fit: f64::NEG_INFINITY, reported: Vec::new(), current: [None, None], clocks: VecDeque::new(), next_sid: 0, waiting: Vec::new(), prio: HashMap::new(), numbers: HashMap::new() }
+    }
+
+    /// Live basketball with OCR scoreboard. Reserve time for the board operator
+    /// and frame scheduling within a nominal 20 second broadcast budget.
+    pub fn broadcast(baskets: [Vec2; 2]) -> Self {
+        let mut scorer = Self::new(baskets, ScorerCfg {
+            lag: 5.0, number_wait: 15.0, priority_s: 15.0, ..Default::default()
+        });
+        scorer.stable_only = true;
+        scorer
     }
 
     /// The current score as the filter accepted it.
@@ -273,7 +286,26 @@ impl LiveScorer {
     /// One tracked frame. Returns updates of earlier events whose shooter's number is now known.
     pub fn push_frame(&mut self, s: Snapshot) -> Vec<ScoreEvent> {
         let t = s.t;
+        if self.stable_only {
+            self.runs.retain(|_, r| t - r.3 <= 1.0);
+            self.numbers.retain(|_, v| t - v.3 <= 1.0);
+        }
         for p in &s.players {
+            if self.stable_only {
+                let key = (p.id, p.segment);
+                self.numbers.remove(&key);
+                let Some(n) = p.number.filter(|_| p.read && p.team != Team::Unknown) else {
+                    self.runs.remove(&key);
+                    continue;
+                };
+                let run = self.runs.entry(key).or_insert((p.team, n, t, t, 0));
+                if run.0 != p.team || run.1 != n || t < run.3 {
+                    *run = (p.team, n, t, t, 0);
+                }
+                if run.4 == 0 || t > run.3 { run.4 += 1; }
+                run.3 = t;
+                if run.4 < 3 || t - run.2 < 0.8 { continue; }
+            }
             if let Some(n) = p.number {
                 self.numbers.insert((p.id, p.segment), (p.team, n, p.read, t));
             } else {
@@ -388,6 +420,7 @@ impl LiveScorer {
                 // a step down or a jump the fit cannot explain step by step: one change
                 let t = tl.changes.iter().rev().find(|c| c.home == home && c.t <= settled).map(|c| c.t).unwrap_or(settled);
                 let e = self.attribute(team, cur, state, t);
+                if e.pending { self.waiting.push(e.clone()); }
                 self.reported.push(e.clone());
                 out.push(e);
             } else {
@@ -434,7 +467,7 @@ impl LiveScorer {
             e.basis = basis;
             e.shooter = Some(k);
             e.confidence = share;
-            match self.numbers.get(&k).filter(|v| v.0 == team) {
+            match self.numbers.get(&k).filter(|v| v.0 == team && v.3 < t + self.cfg.number_wait) {
                 Some(&(_, n, read, _)) => {
                     e.number = Some(n);
                     e.read = read;
@@ -697,6 +730,22 @@ mod tests {
         }
         assert_eq!(ev.len(), 1);
         assert_eq!((ev[0].kind, ev[0].basis, ev[0].number), (ScoreKind::FreeThrow, Basis::FreeThrowLine, Some(13)));
+    }
+
+    #[test]
+    fn broadcast_requires_stable_direct_number_in_one_segment() {
+        let mut sc = LiveScorer::broadcast([Vec2::new(1.575, 7.5), Vec2::new(26.425, 7.5)]);
+        for (t, seg, read, accepted) in [
+            (0.0, 0, true, false), (0.5, 0, true, false), (1.0, 0, false, false),
+            (1.5, 0, true, false), (2.0, 0, true, false), (2.5, 1, true, false),
+            (3.0, 1, true, false), (3.5, 1, true, true), (5.0, 1, true, false),
+        ] {
+            let mut player = pl(7, Team::Home, 3.0, 7.0, Some(11));
+            player.segment = seg;
+            player.read = read;
+            sc.push_frame(Snapshot { t, players: vec![player], ..Default::default() });
+            assert_eq!(sc.numbers.contains_key(&(7, seg)), accepted);
+        }
     }
 
     #[test]

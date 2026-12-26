@@ -1824,13 +1824,15 @@ fn cmd_live(o: &Opts, input: &str) {
     let mut scenes = o.has("scenes").then(|| { let mut d = SceneDetector::new(profile.clone()); d.direction = direction_opt(o); d });
     let pick_roster = (mcfg.roster_home.iter().map(|&n| n as u64).collect::<Vec<_>>(), mcfg.roster_away.iter().map(|&n| n as u64).collect::<Vec<_>>());
     let mut mm = Minimap::new(mcfg, Box::new(projector));
+    let mut minutes = basketball_minutes::Minutes::default();
     for (flag, team) in [("starters-home", Team::Home), ("starters-away", Team::Away)] {
         if let Some(raw) = o.s(flag) {
             let starters = raw.split(',').map(|s| s.trim().parse::<u8>()).collect::<Result<Vec<_>, _>>();
             if profile.id != "basketball" || !o.has("numbers") ||
-                !starters.is_ok_and(|ns| ns.len() == 5 && mm.seed_starters(team, &ns)) {
+                !starters.as_ref().is_ok_and(|ns| ns.len() == 5 && mm.seed_starters(team, ns)) {
                 fail::<()>(format!("--{flag}: basketball, --numbers, 5 distinct roster numbers (e.g. 4,7,9,11,15)"));
             }
+            if let Ok(ns) = starters { minutes.seed(team, ns); }
         }
     }
 
@@ -1967,6 +1969,7 @@ fn cmd_live(o: &Opts, input: &str) {
         };
         for r in &board_readings {
             mm.observe_game_clock(r.t, r.clock);
+            minutes.clock(r.t, r.clock, r.period);
             if r.clock.is_some() { last_clock_seen = Some(r.t); }
         }
         let state = mm.process(t, &dets);
@@ -2003,6 +2006,9 @@ fn cmd_live(o: &Opts, input: &str) {
         frame.rgb = Vec::new(); // free the big buffer early
         let age_ms = arrival.elapsed().as_secs_f64() * 1000.0;
         let mut v = state_json_with(&state, &sc);
+        if scorer.is_some() {
+            v["live_minutes"] = minutes.frame(t, &state.events);
+        }
         v["age_ms"] = serde_json::json!((age_ms * 10.0).round() / 10.0);
         v["ocr"] = serde_json::json!({"background":numbers.is_some(),"pending":numbers.as_ref().map(|n|!n.ready()).unwrap_or(false),"applied":ocr_applied,"stale":ocr_stale,"errors":ocr_errors});
         v["performance"] = serde_json::json!({"tiles":selected.len(),"total_tiles":tiles.len(),"full_sweep":full_sweep,"inference_ms":inference_ms,"dropped_frames":latest.dropped.load(Ordering::Relaxed),"queue_capacity":1,"age_scope":"decoded_frame_to_result","recovery_tiles":recovery_tiles,"workers":model.workers(),
@@ -3239,3 +3245,6 @@ mod tests {
         }
     }
 }
+
+#[path = "basketball/minutes.rs"]
+mod basketball_minutes;

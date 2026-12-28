@@ -161,6 +161,8 @@ def main():
     parser.add_argument('--home',default='Schapen Sharks')
     parser.add_argument('--away',default='Gast')
     a=parser.parse_args()
+    from pair_control import Control
+    control=Control()
     controller=Breaks()
     card=a.card
     tmp=card.with_name(card.name+'.part')
@@ -183,7 +185,10 @@ def main():
                     continue
                 line+=chunk
                 if not line.endswith('\n'):continue
-                try: state=controller.update(json.loads(line))
+                try:
+                    frame=json.loads(line)
+                    state=controller.update(frame)
+                    control.update(frame,state)
                 except (ValueError,TypeError,KeyError):
                     controller=Breaks()
                     state=None

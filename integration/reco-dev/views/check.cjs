@@ -1,0 +1,14 @@
+const fs=require('fs'),vm=require('vm'),assert=require('assert');
+const elements={},ctx=new Proxy({},{get:()=>()=>{}});
+global.document={getElementById:id=>elements[id]??={value:'',pause(){},paused:true,getContext:()=>ctx,getBoundingClientRect:()=>({left:0,top:0,width:1280,height:720})}};
+global.requestAnimationFrame=()=>{};
+vm.runInThisContext(fs.readFileSync(process.argv[2],'utf8').split('<script>')[1].split('</script>')[0]);
+const click=()=>elements.cover.onclick({target:elements.cover,clientX:640,clientY:360});
+click();assert.match(elements.report.textContent,/14.00 . 7.50/);
+assert(inside(geometry(1).rings[0])&&inside(geometry(2).rings[1]));
+assert(geometry(0).court_polygon.length>=3);
+assert(geometry(1).panorama_uv[4][0]<.5&&geometry(2).panorama_uv[4][0]>.5);
+elements.next.onclick();elements.mode.value='0';click();
+assert(Math.abs(geometry(1).rings[0][0]-.5)<1e-6);
+global.save=async data=>{const rows=(await new Blob(data).text()).trim().split('\n').map(JSON.parse);assert.equal(rows.length,4);assert.equal(rows[3].t,.066666);console.log('OK')};
+elements.export.onclick();

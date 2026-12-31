@@ -1,0 +1,108 @@
+<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SharksTV · Court Replay</title>
+<style>
+*{box-sizing:border-box}body{background:#071526;color:#f1f7fa;font:15px system-ui;margin:auto;max-width:1600px;padding:22px}header,nav,.bar{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{justify-content:space-between;margin-bottom:18px}b,h3{color:#51e2d5;letter-spacing:1px}h3{font-size:13px;margin:2px 0 12px}main{display:grid;grid-template-columns:1.55fr 1fr;gap:14px}section{background:#102338;padding:16px;border-radius:12px;min-width:0}button,select,.file,input{background:#203c56;color:white;border:1px solid #365773;padding:9px 12px;border-radius:7px;cursor:pointer;font:inherit}button:hover,.file:hover{background:#28526b}input[type=file]{display:none}#stage{position:relative;background:#06101e;aspect-ratio:16/9}video,#cover{position:absolute;width:100%;height:100%;object-fit:fill;inset:0}#cover{cursor:crosshair}canvas{width:100%;display:block}input[type=range]{width:100%;padding:0;accent-color:#51e2d5}input[type=number]{width:90px}nav{margin:12px 0}small,p{line-height:1.5;color:#bed1e2}#report,#status{font-variant-numeric:tabular-nums}#report{padding:10px 0;color:#ffca76}#stats{line-height:1.8}#map{margin-bottom:14px}#warn{color:#ffca76}footer{margin-top:16px} @media(max-width:900px){main{grid-template-columns:1fr}body{padding:10px}}
+</style>
+<header><div><b>SHARKS / TV</b>　 COURT REPLAY</div><label class="file">Spielvideo öffnen<input type="file" id="file" accept="video/*,.mkv"></label></header>
+<main><section><h3>VIRTUELLE KAMERA</h3><div id="stage"><video id="video" playsinline></video><canvas width="1280" height="720" id="cover"></canvas></div>
+<nav><button id="run">▶ / Ⅱ</button><button id="back">−1 Bild</button><button id="next">+1 Bild</button><span id="status"></span></nav>
+<input type="range" id="seek" min="0" step="1" value="0">
+<nav><select id="mode"><option value="">Bodenpunkt messen</option><option value="0">Ring links markieren</option><option value="1">Ring rechts markieren</option><option value="2">Brettmitte links</option><option value="3">Brettmitte rechts</option></select><button id="undo">Markierung löschen</button></nav>
+<div id="report">Video wählen und die Ringmitten anklicken. Zum Messen den Fußpunkt wählen.</div>
+<div class="bar"><label>Videozeit minus Logzeit (s) <input id="offset" type="number" step="0.033" value="0"></label><button id="save">Kalibrierung sichern</button><label class="file">Laden<input id="restore" type="file" accept=".json"></label></div>
+<p id="warn"></p></section>
+<section><h3>SICHTFELD AUF DEM COURT</h3><canvas width="900" height="510" id="map"></canvas><h3>GESAMTPANORAMA · 360° × 180°</h3><canvas id="pano" width="900" height="450" style="width:100%;background:#102e41"></canvas><div id="stats"></div><p id="quality"></p><button id="export">Ausschnitte als JSONL exportieren</button></section></main>
+<footer><small>Türkis markiert den geometrischen Sichtbereich. Verdeckungen und Bildmasken sind nicht berücksichtigt. Orange Kreise sind geschätzte Ringmitten, grüne Kreise manuelle Markierungen. Entfernungen gelten nur auf dem Boden. Bei einer Pausengrafik zeigt die Karte die Kameraposition hinter der Grafik.</small></footer>
+<script>
+const C=/*CONFIG*/,raw=atob('/*DATA*/'),buf=new DataView(Uint8Array.from(raw,c=>c.charCodeAt(0)).buffer),N=buf.byteLength/32;
+const $=id=>document.getElementById(id),video=$('video'),slider=$('seek'),[L,W]=C.court,B=C.basis,cam=C.camera;
+slider.max=N-1;
+const dot=(a,b)=>a.reduce((s,x,i)=>s+x*b[i],0),mul=(a,k)=>a.map(x=>x*k),add=(a,b)=>a.map((x,i)=>x+b[i]),norm=a=>mul(a,1/Math.hypot(...a)),col=i=>B.map(r=>r[i]);
+function row(i){let j=i*32;return {t:buf.getFloat64(j,true),frame:buf.getUint32(j+8,true),source:buf.getUint32(j+12,true),yaw:buf.getFloat32(j+16,true),pitch:buf.getFloat32(j+20,true),vfov:buf.getFloat32(j+24,true),flags:buf.getUint32(j+28,true)}}
+function ray(x,y,z){return B.map(r=>dot(r,[x,y,z,1]))}
+let marks={},point=null,current=0,url=null;
+function axes(r){
+ let sy=Math.sin(r.yaw),cy=Math.cos(r.yaw),sp=Math.sin(r.pitch),cp=Math.cos(r.pitch),k=Math.tan(r.vfov*Math.PI/360);
+ let f=[-cp*sy,sp,-cp*cy],a=mul([cy,0,-sy],1/(k*C.viewport[0]/C.viewport[1])),b=mul([sp*sy,cp,sp*cy],1/k);
+ return [a,b,f]
+}
+function image(ax,d){
+ let z=dot(ax[2],d);if(z<=1e-8)return null;
+ return [.5+.5*dot(ax[0],d)/z,.5-.5*dot(ax[1],d)/z]
+}
+function unproject(ax,u,v){return norm(add(ax[2],add(mul(ax[0],(2*u-1)/dot(ax[0],ax[0])),mul(ax[1],(1-2*v)/dot(ax[1],ax[1])))))}
+const inside=p=>p&&p.every(n=>n>=0&&n<=1);
+function floor(d){let z=dot(d,col(2));if(z>=-1e-7)return null;return [0,1].map(i=>cam[i]-cam[2]*dot(d,col(i))/z)}
+function polygon(ax){
+ let p=[[0,0],[L,0],[L,W],[0,W]];
+ for(let a of [ax[0],mul(ax[0],-1),ax[1],mul(ax[1],-1)]){
+  let q=[],dist=x=>dot(add(a,ax[2]),ray(...x,0));
+  for(let i=0;i<p.length;i++){
+   let x=p[i],y=p[(i+1)%p.length],u=dist(x),v=dist(y);
+   if(u>=0)q.push(x);
+   if((u>=0)!=(v>=0))q.push(add(mul(x,1-u/(u-v)),mul(y,u/(u-v))))
+  }p=q
+ }return p
+}
+function panoUV(d){return [.5+Math.atan2(d[0],-d[2])/(2*Math.PI),.5-Math.asin(Math.max(-1,Math.min(1,d[1])))/Math.PI]}
+function panorama(ax){
+ const c=$('pano').getContext('2d');c.clearRect(0,0,900,450);
+ function path(points,color,width){
+  c.beginPath();let prev=-1;
+  for(let d of points){let [x,y]=panoUV(norm(d));if(Math.abs(x-prev)>.5)c.moveTo(x*900,y*450);else c.lineTo(x*900,y*450);prev=x}
+  c.strokeStyle=color;c.lineWidth=width;c.stroke()
+ }
+ const edge=[[0,0],[1,0],[1,1],[0,1],[0,0]];
+ const sample=fn=>edge.slice(0,4).flatMap((a,i)=>Array.from({length:41},(_,j)=>fn(...add(mul(a,1-j/40),mul(edge[i+1],j/40)))));
+ path(sample((u,v)=>ray(u*L,v*W,0)),'#cadce6',3);
+ path(sample((u,v)=>unproject(ax,u,v)),'#51e2d5',4);
+ for(let i=0;i<2;i++){let [u,v]=panoUV(norm(marks[i]?.ray||ray(i?L-1.575:1.575,W/2,3.05)));c.fillStyle='#ffbc50';c.fillRect(900*u-5,450*v-5,10,10)}
+}
+function geometry(i){
+ let r=row(i),ax=axes(r),rings=[1.575,L-1.575].map((x,k)=>image(ax,marks[k]?.ray||ray(x,W/2,3.05)));
+ let homography=[mul(add(ax[2],ax[0]),.5),mul(add(ax[2],mul(ax[1],-1)),.5),ax[2]].map(a=>[0,1,3].map(j=>dot(a,col(j))));
+ return {...r,panorama_uv:[[0,0],[1,0],[1,1],[0,1],[.5,.5]].map(p=>panoUV(unproject(ax,...p))),court_polygon:polygon(ax),floor_to_uv:homography,rings,boards:[2,3].map(k=>marks[k]?image(ax,marks[k].ray):null),corner_rays:[[0,0],[1,0],[1,1],[0,1]].map(p=>unproject(ax,...p))}
+}
+function draw(i){
+ current=Math.max(0,Math.min(N-1,i));slider.value=current;
+ let g=geometry(current),ax=axes(g),ctx=$('cover').getContext('2d'),m=$('map').getContext('2d');
+ panorama(ax);ctx.clearRect(0,0,1280,720);m.clearRect(0,0,900,510);
+ function circle(c,x,y,r,color){c.strokeStyle=color;c.lineWidth=3;c.beginPath();c.arc(x,y,r,0,2*Math.PI);c.stroke()}
+ const k=Math.min(860/L,470/W),X=x=>450+(x-L/2)*k,Y=y=>255+(y-W/2)*k;
+ m.fillStyle='#15394b';m.fillRect(X(0),Y(0),L*k,W*k);
+ m.beginPath();g.court_polygon.forEach(([x,y],j)=>j?m.lineTo(X(x),Y(y)):m.moveTo(X(x),Y(y)));m.closePath();m.fillStyle='#29d4c463';m.fill();m.lineWidth=4;m.strokeStyle='#51e2d5';m.stroke();
+ m.strokeStyle='#c9dfed';m.lineWidth=2;m.strokeRect(X(0),Y(0),L*k,W*k);m.beginPath();m.moveTo(450,Y(0));m.lineTo(450,Y(W));m.stroke();circle(m,450,255,1.8*k,'#c9dfed');
+ for(let j=0;j<2;j++){let x=j?L-1.575:1.575;circle(m,X(x),255,8,'#ffc45c');m.strokeStyle='#c9dfed';m.strokeRect(X(j?L-5.8:0),Y(W/2-2.45),5.8*k,4.9*k)}
+ ;[...g.rings,...g.boards].forEach((p,j)=>{if(inside(p))circle(ctx,p[0]*1280,p[1]*720,j<2?13:7,marks[j]?'#51e2d5':'#ffb145')})
+ if(point){let uv=image(ax,ray(...point,0));if(inside(uv))circle(ctx,uv[0]*1280,uv[1]*720,8,'#fff');circle(m,X(point[0]),Y(point[1]),9,'white')}
+ $('status').textContent='Bild '+g.frame+' · '+g.t.toFixed(3)+' s';
+ $('stats').textContent='Schwenk '+(g.yaw*180/Math.PI).toFixed(1)+'° · Neigung '+(g.pitch*180/Math.PI).toFixed(1)+'° · Vertikaler Bildwinkel '+g.vfov.toFixed(1)+'°';
+ $('warn').textContent=(g.flags?'Ausgabe dieses Bildes unsicher. ':'')+(C.rms>.25?'Hohe mittlere Abweichung. Kalibrierung prüfen. ':'')+(C.gaps?C.gaps+' fehlende Messungen. ':'')+(!video.paused&&Math.abs(video.currentTime-offset()-g.t)>.15?'Video und Logzeit weichen ab.':'');
+}
+$('quality').textContent=C.points+' Referenzen · RMS '+C.rms.toFixed(2)+' m · Maximum '+C.worst.toFixed(2)+' m · geschätzte Höhe '+cam[2].toFixed(2)+' m · Zeitbasis '+C.clock;
+const offset=()=>Number($('offset').value)||0;
+function jump(n){video.pause();draw(n);if(url)video.currentTime=Math.max(0,row(current).t+offset())}
+function sync(t){
+ let lo=0,hi=N-1;while(lo<hi){let mid=(lo+hi)>>1;if(row(mid).t<t)lo=mid+1;else hi=mid}
+ draw(lo&&t-row(lo-1).t<row(lo).t-t?lo-1:lo)
+}
+$('file').onchange=e=>{if(url)URL.revokeObjectURL(url);url=URL.createObjectURL(e.target.files[0]);video.src=url;video.onloadedmetadata=()=>jump(current)};
+video.onerror=()=>{$('report').textContent='Video nicht abspielbar. Lokale MP4-Datei mit unterstütztem Codec verwenden.'};
+$('run').onclick=()=>{if(url) video.paused?video.play():video.pause()};
+$('next').onclick=()=>jump(current+1);$('back').onclick=()=>jump(current-1);slider.oninput=()=>jump(+slider.value);$('offset').onchange=()=>jump(current);
+function tick(){if(!video.paused)sync(video.currentTime-offset());requestAnimationFrame(tick)}tick();
+$('cover').onclick=e=>{
+ video.pause();let box=e.target.getBoundingClientRect(),u=(e.clientX-box.left)/box.width,v=(e.clientY-box.top)/box.height;
+ let r=row(current),d=unproject(axes(r),u,v),id=$('mode').value;
+ if(id!==''){marks[id]={ray:d,frame:r.frame,uv:[u,v]};$('report').textContent='Markierung für Bild '+r.frame+' übernommen. Kalibrierung sichern.'}
+ else {point=floor(d);if(point&&(point[0]<0||point[0]>L||point[1]<0||point[1]>W))point=null;
+ $('report').textContent=point?'Position '+point.map(x=>x.toFixed(2)).join(' / ')+' m · Entfernung links / rechts '+[1.575,L-1.575].map(x=>Math.hypot(x-point[0],W/2-point[1]).toFixed(2)).join(' / ')+' m':'Kein Bodenpunkt im Spielfeld.'}
+ draw(current)
+};
+$('undo').onclick=()=>{delete marks[$('mode').value];point=null;draw(current)};
+function save(data,name){let link=document.createElement('a');link.href=URL.createObjectURL(new Blob(data,{type:'application/octet-stream'}));link.download=name;link.click();setTimeout(()=>URL.revokeObjectURL(link.href),30000)}
+$('save').onclick=()=>save([JSON.stringify({id:C.id,marks,offset:offset()})],'landmarks.json');
+$('restore').onchange=async e=>{try{let x=JSON.parse(await e.target.files[0].text());if(x.id!==C.id||!Number.isFinite(x.offset)||!Object.values(x.marks).every(m=>m.ray.length===3&&m.ray.every(Number.isFinite)))throw Error();marks=x.marks;$('offset').value=x.offset;jump(current)}catch{$('report').textContent='Kalibrierung passt nicht zu diesem Log.'}};
+$('export').onclick=async()=>{let parts=[JSON.stringify({calibration:C,marks,offset:offset()})+'\n'];for(let i=0;i<N;i+=1000){let s='';for(let j=i;j<Math.min(i+1000,N);j++)s+=JSON.stringify(geometry(j))+'\n';parts.push(new Blob([s]));await new Promise(r=>setTimeout(r,0))}save(parts,'views.jsonl')};
+draw(0)
+</script></html>

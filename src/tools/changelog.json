@@ -1,4 +1,26 @@
 {
+  "0.28.0": {
+    "de": [
+      "3D-Viewer (Alpha): Unter 6 · Auswertung öffnest du ein fertiges Ergebnis als 3D-Szene – mit vier Kameras, Zeitlupe, Laufwegen, Ereignissen und Abständen. Zum Start für Basketball, Futsal und Fußball.",
+      "Was die Daten nicht hergeben, ist gekennzeichnet: Lauf- und Armbewegungen sind nur Darstellung. Im Basketball ist die Ballhöhe geschätzt, im Futsal und Fußball liegt der Ball immer am Boden.",
+      "Alles läuft auf dem eigenen Rechner, ohne Internet. Bisher nur mit künstlichen Aufnahmen erprobt – Rückmeldungen mit echten Spielen sind willkommen."
+    ],
+    "en": [
+      "3D viewer (alpha): in 6 · Evaluation you open a finished result as a 3D scene – with four cameras, slow motion, trails, events and distances. For basketball, futsal and football to begin with.",
+      "What the data cannot tell is marked: running and arm movements are illustration only. In basketball the ball height is estimated, in futsal and football the ball always lies on the ground.",
+      "Everything runs on your own computer, without internet. Tried on synthetic recordings only so far – reports from real games are welcome."
+    ],
+    "fr": [
+      "Visualiseur 3D (alpha) : dans 6 · Évaluation, ouvrez un résultat terminé en scène 3D – avec quatre caméras, ralenti, trajets, événements et distances. Pour commencer : basket, futsal et football.",
+      "Ce que les données ne disent pas est signalé : les mouvements des jambes et des bras sont une simple illustration. Au basket, la hauteur du ballon est estimée ; au futsal et au football, le ballon est toujours au sol.",
+      "Tout fonctionne sur votre ordinateur, sans internet. Essayé seulement sur des enregistrements synthétiques – les retours de vrais matchs sont bienvenus."
+    ],
+    "es": [
+      "Visor 3D (alfa): en 6 · Evaluación abres un resultado terminado como escena 3D, con cuatro cámaras, cámara lenta, recorridos, eventos y distancias. Para empezar, baloncesto, futsal y fútbol.",
+      "Lo que los datos no dicen está señalado: los movimientos de piernas y brazos son solo ilustrativos. En baloncesto la altura del balón es una estimación; en futsal y fútbol el balón está siempre en el suelo.",
+      "Todo funciona en tu ordenador, sin internet. Por ahora solo se ha probado con grabaciones sintéticas; se agradecen comentarios con partidos reales."
+    ]
+  },
   "0.26.0": {
     "de": [
       "Wer ist wer? Mit „Spieler über das ganze Spiel zuordnen“ (run … --players) trägt die Minimap durchgehend Trikotnummern. Drei Dinge entscheiden gemeinsam: wer laut Aufstellung auf dem Feld steht, Nummer und Aussehen (ein kleines Netz lernt die Spieler nur aus diesem Spiel) und wohin jemand zwischen zwei Bildern gelaufen sein kann. An einem echten Spiel stimmten 91 % der verdeckten Kontroll-Lesungen, im Mittel trugen knapp vier von fünf Spielern je Team eine Nummer.",

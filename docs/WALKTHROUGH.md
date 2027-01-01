@@ -299,6 +299,12 @@ Under *Evaluation* choose a `.jsonl` file and click *Evaluate*. The report appea
 Under *Tactics board* you stop a result at a *Moment* (e.g. `12:30`) and open that moment as a tactics board: all players and the ball stand where they were at that time, *Trail (s)* draws the last seconds of their paths. On the board you can move players, draw and save; a board you saved for the same moment opens again as you left it. More in [Tactics board scenes](../README.md#tactics-board-scenes).
 
 
+### 3D viewer (alpha)
+
+*Open the 3D viewer* shows the chosen result as a 3D scene, starting at the time set for the tactics board if you like. For now it is offered for basketball, futsal and football only. Turn the view with mouse or finger; a click on an event jumps to two seconds before it.
+
+The positions come from the result, **running and arm movements are illustration only**. In basketball the ball height is estimated, and every detected shot flies to the rim, a miss too. In futsal and football the ball always lies on the ground; with high balls its position is off.
+
 ## Step 7 · Statistics
 
 Choose a `.jsonl` file from `out/` at the top. The statistics follow the sport of the calibration (`court.json`) and need that calibration. **Attempts** are counted – whether a shot went in is not something the detection can see. Every dot, cell and bar shows its exact values when the mouse rests on it.

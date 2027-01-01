@@ -117,7 +117,7 @@ pub fn scene_from_json(v: &Value) -> Result<BoardScene, String> {
 
 /// The `"t"` of a state line without parsing the whole (long) line. `run --json` writes the keys
 /// sorted, so the frame time is the last key (`{"ball":…,"t":12.5}`); older files had it first.
-fn quick_t(line: &str) -> Option<f64> {
+pub(crate) fn quick_t(line: &str) -> Option<f64> {
     let num = |s: &str| -> Option<(f64, usize)> {
         let end = s.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == 'e' || c == 'E' || c == '+')).unwrap_or(s.len());
         s[..end].parse().ok().map(|t| (t, end))

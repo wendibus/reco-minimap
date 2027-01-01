@@ -299,6 +299,12 @@ Wähle unter *Auswertung* eine `.jsonl`-Datei und klicke *Auswerten*. Der Berich
 Unter *Taktikboard* hältst du ein Ergebnis an einem *Zeitpunkt* an (z. B. `12:30`) und öffnest diesen Moment als Taktiktafel: Alle Spieler und der Ball stehen dort, wo sie zu diesem Zeitpunkt waren, *Laufweg (s)* zeichnet die letzten Sekunden ihrer Wege ein. Auf der Tafel kannst du Spieler verschieben, zeichnen und speichern; ein gespeichertes Board desselben Zeitpunkts öffnet sich wieder so, wie du es verlassen hast. Mehr dazu in [Taktiktafel-Szenen](../README.md#tactics-board-scenes).
 
 
+### 3D-Viewer (Alpha)
+
+*3D-Viewer öffnen* zeigt das gewählte Ergebnis als 3D-Szene, auf Wunsch ab dem Zeitpunkt, der beim Taktikboard eingestellt ist. Es gibt ihn vorerst nur für Basketball, Futsal und Fußball. Mit Maus oder Finger drehst du die Ansicht, ein Klick auf ein Ereignis springt zwei Sekunden davor.
+
+Die Positionen stammen aus dem Ergebnis, **Lauf- und Armbewegungen sind nur Darstellung**. Im Basketball ist die Ballhöhe geschätzt, und jeder erkannte Wurf fliegt zum Ring, auch ein Fehlwurf. Im Futsal und Fußball liegt der Ball immer am Boden; bei hohen Bällen weicht seine Position ab.
+
 ## Schritt 7 · Statistik
 
 Wähle oben eine `.jsonl`-Datei aus `out/`. Die Statistik richtet sich nach der Sportart aus der Kalibrierung (`court.json`) und braucht diese Kalibrierung. Gezählt werden **Versuche** – ob ein Wurf oder Schuss traf, sieht die Erkennung nicht. Jeder Punkt, jedes Feld und jeder Balken zeigt seine genauen Werte, wenn die Maus darauf ruht.

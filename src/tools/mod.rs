@@ -33,3 +33,4 @@ pub mod ticker_sim;
 pub mod ui;
 pub mod update;
 pub mod video;
+pub mod viewer3d;

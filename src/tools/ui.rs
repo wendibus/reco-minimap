@@ -1132,6 +1132,19 @@ fn handle(mut s: TcpStream, ui: Arc<Ui>) {
         },
         ("GET", "/review") => respond(&mut s, "200 OK", "text/html; charset=utf-8", include_str!("review.html").as_bytes()),
         ("GET", "/review.js") => respond(&mut s, "200 OK", "application/javascript; charset=utf-8", include_str!("review.js").as_bytes()),
+        // the 3D viewer (alpha); three.js is embedded, so it works without internet
+        ("GET", "/viewer3d") => respond(&mut s, "200 OK", "text/html; charset=utf-8", include_str!("viewer3d.html").as_bytes()),
+        ("GET", "/viewer3d.js") => respond(&mut s, "200 OK", "application/javascript; charset=utf-8", include_str!("viewer3d.js").as_bytes()),
+        ("GET", "/three.min.js") => respond(&mut s, "200 OK", "application/javascript; charset=utf-8", include_bytes!("vendor/three.min.js")),
+        ("GET", "/three-orbit.js") => respond(&mut s, "200 OK", "application/javascript; charset=utf-8", include_bytes!("vendor/three-orbit.js")),
+        ("POST", "/api/viewer3d/info") => match super::viewer3d::info(Path::new(&get_s(&b, "dir")), &get_s(&b, "file")) {
+            Ok(v) => jres(&mut s, json!({"ok": true, "info": v})),
+            Err(e) => err(&mut s, e),
+        },
+        ("POST", "/api/viewer3d/frames") => match super::viewer3d::frames(Path::new(&get_s(&b, "dir")), &get_s(&b, "file"), b["from"].as_f64().unwrap_or(0.0), b["to"].as_f64().unwrap_or(0.0)) {
+            Ok(v) => jres(&mut s, json!({"ok": true, "window": v})),
+            Err(e) => err(&mut s, e),
+        },
         ("GET", "/api/review/sports") => {
             let sports: Vec<Value> = BUILTIN_IDS.iter().filter_map(|id| SportProfile::builtin(id)).map(|p| json!({"id":p.id,"field":[p.field.length,p.field.width],"lines":p.lines.iter().map(|line| line.iter().map(|v| [v.x,v.y]).collect::<Vec<_>>()).collect::<Vec<_>>()})).collect();
             jres(&mut s, json!({"sports":sports}));

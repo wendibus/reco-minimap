@@ -378,6 +378,22 @@ function SimulateCard({ outs }: { outs: OutFile[] }) {
   </Card>;
 }
 
+/** Sports the alpha of the 3D viewer offers (same list as `viewer3d::SPORTS` in Rust). */
+const VIEWER3D_SPORTS = new Set(['basketball', 'futsal', 'football']);
+
+/** The chosen result as a 3D scene in its own page, starting at the moment chosen for the board. */
+function Viewer3DCard({ file, at }: { file: string; at: string }) {
+  const { dir, files, lang } = useApp();
+  const ready = !!file && !!files.court;
+  const href = `/viewer3d?${new URLSearchParams({ dir, file, lang, ...(at ? { at } : {}) })}`;
+  return <section className="mm-card">
+    <h2>{T('v3d.title')} <span className="mm-alpha">{T('v3d.alpha')}</span></h2>
+    <p className="mm-hint">{T('v3d.ui_hint')}</p>
+    <div className="mm-row mm-gap"><Btn primary hint={T('v3d.ui_hint')} disabled={!ready} onClick={() => { window.open(href, '_blank', 'noopener'); }}>{T('v3d.ui_open')}</Btn></div>
+    <p className="mm-hint">{T('v3d.alpha_note')}</p>
+  </section>;
+}
+
 // ---------------------------------------------------------------- 6 · evaluation (run report, tactics board)
 export function EvalPanel() {
   const { project, dir, files, mutate, runJob, log, t } = useApp();
@@ -420,6 +436,7 @@ export function EvalPanel() {
         <span className="mm-muted">{T('board.ui_trail')}</span><input type="number" min={0} value={trail} style={{ width: 70 }} onChange={(e) => setTrail(+e.target.value || 0)} />
         <Btn primary hint={t.hints.board} disabled={!outs.length || !files.court} onClick={() => { const c = project.colors; mutate((p) => { p.board_at = at.trim(); p.board_trail = trail || 5; p.board_before = before; }); void runJob('board', { file, at: boardAt, trail: trail || 5, draw_home: c.draw_home, draw_away: c.draw_away }); }}>{T('board.ui_open')}</Btn></div>
     </Card>
+    {VIEWER3D_SPORTS.has(project.sport) && <Viewer3DCard file={file} at={boardAt} />}
     {project.sport === 'basketball' && <SimulateCard outs={files.out} />}
     <RenderCard outs={files.out} />
   </>;

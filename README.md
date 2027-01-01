@@ -33,7 +33,7 @@ Everything runs locally. No video, frame or model leaves your computer. The only
 2. [Install](#install)
 3. [Quick start](#quick-start)
 4. [Shirt colours and goalkeepers](#shirt-colours-and-goalkeepers)
-5. [Tactics board scenes](#tactics-board-scenes)
+5. [Tactics board scenes](#tactics-board-scenes) (with the [3D viewer](#3d-viewer-alpha))
 6. [Sports](#sports)
 7. [Models from Reco Trainer](#models-from-reco-trainer)
 8. [Jersey numbers and substitutions](#jersey-numbers-and-substitutions)
@@ -247,6 +247,18 @@ With `--states` a new scene is cut from the run (overwriting `scene.json`); with
 reco-minimap run game.mp4 --model … --court court.json --teams teams.json --json game.jsonl
 reco-minimap snapshot game.jsonl --court court.json --teams teams.json --at 12:34 --trail 5 --out scene.json --svg scene.svg
 ```
+
+### 3D viewer (alpha)
+
+Step 6 · Evaluation opens a finished result (`.jsonl`) as a 3D scene in the browser: four cameras (stand, from above, behind the basket or goal, following the ball), slow motion and single frames, trails of the last 3 s, the events of the run, nearest opponent, distance to the basket or goal and running speed. A whole game works, the page loads it in windows. It runs locally and needs no internet; `court.json` must be in the project.
+
+**Alpha:** offered for `basketball`, `futsal` and `football` only, and tried on synthetic recordings only. Know what is measured and what is not:
+
+* **Positions, numbers, teams and events** come from the result. Pale figures are occluded or lost, their position is an estimate. Holes of more than 1.5 s stay empty.
+* **Running and arm movements** are illustration. The run does not detect poses.
+* **Ball height** is not in the result. In basketball a flight is drawn as a parabola between release and arrival, and every detected shot goes to the rim, a miss too. In futsal and football the ball always stays on the ground, so high balls are displaced.
+
+Other programs may add optional fields to the JSON lines, and the viewer then uses them: `ball.z` (height in metres), `z` of a player (height of the feet in a jump) and `pose` of a player – 17 joints in COCO order as `[dx, dy, dz, confidence]` in metres from the middle of the hips along the field axes, `dz` upwards, `null` for a joint that was not found.
 
 ## Sports
 
@@ -626,6 +638,7 @@ python3 scripts/make_test_assets.py      # synthetic panorama + stand-in ONNX fo
 python3 scripts/coreml_probe.py <model>  # CoreML partitions and per-unit timing
 cd web && npm ci && npm run build        # React interface -> src/tools/webui/ (committed, embedded in the binary)
 cd web && npm run dev                    # live reload against a running `reco-minimap ui` on port 8788
+node --test scripts/viewer3d_test.js     # core of the 3D viewer (ball flights, holes, times)
 node scripts/ui_test.mjs <url> <project> # headless Chrome: 7 steps x 4 languages, hints, no untranslated keys
 cd mac && swift test                     # launcher tests (payload store, signatures, update planning)
 cargo run --example sports_sheet /tmp    # draw all field layouts
@@ -640,6 +653,7 @@ Layout: `src/` core library (geometry, sport profiles, detection decoding, track
 * Detection models come from [Reco Trainer](https://reco.cam); check that you have the rights to the training material before sharing weights.
 * The default model is **YOLO26n** by [Ultralytics](https://github.com/ultralytics/ultralytics) (**AGPL-3.0**), in the export that [Reco camera](https://github.com/reco-project/video-stitcher) publishes. It is downloaded on request, not bundled.
 * The network for the player assignment is trained on your computer; the matrix products come from the [`matrixmultiply`](https://github.com/bluss/matrixmultiply) crate (MIT / Apache-2.0).
+* The 3D viewer uses [three.js](https://threejs.org) r147 (**MIT**), bundled in `src/tools/vendor/` with its license.
 * Built on [ONNX Runtime](https://onnxruntime.ai) through the [`ort`](https://github.com/pykeio/ort) crate and [ffmpeg](https://ffmpeg.org).
 
 ## Architecture update

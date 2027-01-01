@@ -299,6 +299,12 @@ En *Evaluación* elige un archivo `.jsonl` y haz clic en *Evaluar*. El informe a
 En *Pizarra táctica* detienes un resultado en un *Momento* (p. ej. `12:30`) y abres ese momento como pizarra táctica: todos los jugadores y el balón están donde estaban en ese instante, *Recorrido (s)* dibuja los últimos segundos de sus trayectorias. En la pizarra puedes mover jugadores, dibujar y guardar; una pizarra guardada para el mismo momento se vuelve a abrir como la dejaste. Más en [Tactics board scenes](../README.md#tactics-board-scenes) (en inglés).
 
 
+### Visor 3D (alfa)
+
+*Abrir el visor 3D* muestra el resultado elegido como escena 3D, si quieres desde el momento fijado para la pizarra táctica. Por ahora solo está disponible para baloncesto, futsal y fútbol. Gira la vista con el ratón o el dedo; un clic en un evento salta a dos segundos antes.
+
+Las posiciones vienen del resultado, **los movimientos de piernas y brazos son solo ilustrativos**. En baloncesto la altura del balón es una estimación y cada tiro detectado va al aro, también el fallado. En futsal y fútbol el balón está siempre en el suelo; su posición se desvía en los balones altos.
+
 ## Paso 7 · Estadísticas
 
 Elige arriba un archivo `.jsonl` de `out/`. Las estadísticas siguen el deporte de la calibración (`court.json`) y necesitan esa calibración. Se cuentan **intentos**: la detección no ve si un tiro entra. Cada punto, celda y barra muestra sus valores exactos cuando el ratón se detiene encima.

@@ -299,6 +299,12 @@ Sous *Évaluation*, choisissez un fichier `.jsonl` et cliquez *Évaluer*. Le rap
 Sous *Tableau tactique*, vous arrêtez un résultat à un *Instant* (p. ex. `12:30`) et ouvrez ce moment comme tableau tactique : tous les joueurs et le ballon se trouvent là où ils étaient à cet instant, *Trajet (s)* trace les dernières secondes de leurs déplacements. Sur le tableau, vous pouvez déplacer des joueurs, dessiner et enregistrer ; un tableau enregistré pour le même instant se rouvre tel que vous l'avez laissé. Plus de détails dans [Tactics board scenes](../README.md#tactics-board-scenes) (en anglais).
 
 
+### Visualiseur 3D (alpha)
+
+*Ouvrir le visualiseur 3D* affiche le résultat choisi en scène 3D, au besoin à partir du moment réglé pour le tableau tactique. Pour l'instant, il existe seulement pour le basket, le futsal et le football. Tournez la vue à la souris ou au doigt ; un clic sur un événement va deux secondes avant.
+
+Les positions viennent du résultat, **les mouvements des jambes et des bras sont une simple illustration**. Au basket, la hauteur du ballon est estimée et chaque tir détecté va vers l'arceau, même raté. Au futsal et au football, le ballon est toujours au sol ; sa position est décalée pour les ballons hauts.
+
 ## Étape 7 · Statistiques
 
 Choisissez en haut un fichier `.jsonl` dans `out/`. Les statistiques suivent le sport du calibrage (`court.json`) et ont besoin de ce calibrage. Ce sont des **tentatives** qui sont comptées – la détection ne voit pas si un tir est réussi. Chaque point, case et barre affiche ses valeurs exactes quand la souris reste dessus.

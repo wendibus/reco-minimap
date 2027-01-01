@@ -178,3 +178,6 @@
 /* scoreboard / watermark preview */
 .mm-overlay-preview { display: block; width: 100%; height: auto; border-radius: 10px; margin: 6px 0; background: #000; }
 .segmented.mm-wrap { flex-wrap: wrap; }
+
+/* marks a feature that is still being tried out */
+.mm-alpha { display: inline-block; margin-left: 6px; padding: 1px 8px; border-radius: 99px; background: var(--sys-orange-fill, rgba(255, 159, 10, .15)); color: var(--sys-orange, #c25e00); font-size: 11px; font-weight: 600; vertical-align: 2px; }

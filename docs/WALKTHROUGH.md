@@ -303,6 +303,8 @@ Under *Tactics board* you stop a result at a *Moment* (e.g. `12:30`) and open th
 
 *Open the 3D viewer* shows the chosen result as a 3D scene, starting at the time set for the tactics board if you like. For now it is offered for basketball, futsal and football only. Turn the view with mouse or finger; a click on an event jumps to two seconds before it.
 
+The **game video** can run along in sync: *Small video* (move and resize it), *Side by side* or *One above the other*. If it is the wrong one, pick another with *Choose video …*. The browser must be able to play the format, H.264 as MP4 is the safest.
+
 The positions come from the result, **running and arm movements are illustration only**. In basketball the ball height is estimated, and every detected shot flies to the rim, a miss too. In futsal and football the ball always lies on the ground; with high balls its position is off.
 
 ## Step 7 · Statistics

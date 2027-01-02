@@ -252,6 +252,8 @@ reco-minimap snapshot game.jsonl --court court.json --teams teams.json --at 12:3
 
 Step 6 · Evaluation opens a finished result (`.jsonl`) as a 3D scene in the browser: four cameras (stand, from above, behind the basket or goal, following the ball), slow motion and single frames, trails of the last 3 s, the events of the run, nearest opponent, distance to the basket or goal and running speed. A whole game works, the page loads it in windows. It runs locally and needs no internet; `court.json` must be in the project.
 
+**Game video in sync:** small in the picture (drag it, change its size), side by side or one above the other at equal size. While playing the video is the clock and the scene follows. The video is the one recorded in `<name>.dets.jsonl`, otherwise the project's current video (the viewer then asks you to check that it belongs to the result); *Choose video …* takes another one. It must be a format the browser plays: H.264 in MP4 works everywhere, HEVC depends on browser and computer.
+
 **Alpha:** offered for `basketball`, `futsal` and `football` only, and tried on synthetic recordings only. Know what is measured and what is not:
 
 * **Positions, numbers, teams and events** come from the result. Pale figures are occluded or lost, their position is an estimate. Holes of more than 1.5 s stay empty.

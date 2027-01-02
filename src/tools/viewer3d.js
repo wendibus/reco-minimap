@@ -234,6 +234,45 @@ function draw(dt){
   if(cam==='ball'&&focus){const d=V(...focus,1.2).sub(O.target).multiplyScalar(Math.min(1,dt*3));O.target.add(d);C.position.add(d)}
 }
 
+// ---------- the game video
+// While it plays, the video is the clock and the scene follows, so the two cannot drift apart.
+// Result times are video times. Without a usable video at `now` the page keeps its own clock.
+const vid=$('video'),box=$('vid'),views=$('views'),mem=(k,v)=>{try{if(v===undefined)return localStorage.getItem('v3d.'+k);localStorage.setItem('v3d.'+k,v)}catch(e){return null}};
+const MODES={off:'video_off',pip:'video_pip',side:'video_side',stack:'video_stack'};let mode='off',want=true,vpath='',wide=0,pos=[1,0];
+const vsay=t=>{if($('vmsg').textContent!==t)$('vmsg').textContent=t;box.classList.toggle('bad',!!t)};
+const vlen=()=>isFinite(vid.duration)?vid.duration:0,usable=()=>mode!=='off'&&vid.readyState>=1&&!vid.error&&now<vlen()-.05;
+function place(){if(mode!=='pip'){box.style.left=box.style.top='';return}const g=12,w=Math.max(0,views.clientWidth-box.offsetWidth-2*g),h=Math.max(0,views.clientHeight-box.offsetHeight-2*g);box.style.left=g+pos[0]*w+'px';box.style.top=g+pos[1]*h+'px'}
+function setMode(m,keep=true){
+  mode=MODES[m]?m:'off';wide=0;want=true;views.className=mode;if(keep)mem('mode',mode);
+  document.querySelectorAll('#vmode button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.k===mode));
+  $('vsize').hidden=mode!=='pip';$('vsound').hidden=$('vname').hidden=$('vpick').hidden=mode==='off';
+  if(mode==='off')vid.pause();else if(!vpath)vsay(T('v3d.video_none'));place();
+}
+function setVideo(path,sure){
+  vpath=path;want=true;vsay(T('v3d.video_load'));vid.src='/api/viewer3d/video?p='+encodeURIComponent(path);
+  $('vname').textContent=path.split(/[\\/]/).pop()+(sure?'':' – '+T('v3d.video_check'));$('vname').classList.toggle('warn',!sure);
+}
+vid.onloadedmetadata=()=>{vsay('');want=true;place();if(vlen()<I.t1-2){$('vname').textContent=vpath.split(/[\\/]/).pop()+' – '+T('v3d.video_short');$('vname').classList.add('warn')}};
+vid.onerror=()=>{if(vpath)vsay(T(vid.error&&vid.error.code===4?'v3d.video_format':'v3d.video_error'))};
+function clockVideo(dt){ // moves `now` while playing and keeps the picture at `now` while paused
+  const run=playing&&inside(now);
+  if(!usable()){if(!vid.paused)vid.pause();if(mode!=='off'&&vid.readyState>=1&&!vid.error)vsay(now>=vlen()-.05?T('v3d.video_end'):'');if(run){now=clamp(now+dt*+$('speed').value,I.t0,I.t1);want=true}return}
+  vsay('');
+  if(vid.seeking)return;
+  // a hair behind the frame's own time, otherwise rounding shows the picture before it
+  if(want||(!run&&Math.abs(vid.currentTime-now)>.012)){want=false;if(Math.abs(vid.currentTime-now-.002)>.004){vid.currentTime=now+.002;return}}
+  if(!run){if(!vid.paused)vid.pause();return}
+  const r=+$('speed').value;if(vid.playbackRate!==r)vid.playbackRate=r;
+  if(vid.paused){vid.play().catch(e=>{if(e.name==='NotAllowedError'&&!vid.muted){vid.muted=true;$('vsound').setAttribute('aria-pressed',false)}});return}
+  if(vid.readyState>=3)now=clamp(vid.currentTime,I.t0,I.t1);
+}
+$('vsize').oninput=e=>{box.style.setProperty('--w',e.target.value+'%');mem('size',e.target.value);place()};
+$('vsound').onclick=()=>{vid.muted=!vid.muted;$('vsound').setAttribute('aria-pressed',!vid.muted)};
+$('vpick').onclick=async()=>{try{const r=await api('/api/dialog',{kind:'file',prompt:T('v3d.video_pick')});if(r.path){setVideo(r.path,true);mem('file:'+dir+'|'+file,r.path)}}catch(e){vsay(e.message)}};
+box.onpointerdown=e=>{if(mode!=='pip')return;e.preventDefault();box.setPointerCapture(e.pointerId);const g=12,x=e.clientX-box.offsetLeft,y=e.clientY-box.offsetTop;
+  box.onpointermove=m=>{const w=views.clientWidth-box.offsetWidth-2*g,h=views.clientHeight-box.offsetHeight-2*g;pos=[w>0?clamp((m.clientX-x-g)/w,0,1):0,h>0?clamp((m.clientY-y-g)/h,0,1):0];place()};
+  box.onpointerup=box.onpointercancel=()=>{box.onpointermove=null;mem('pos',pos.map(v=>v.toFixed(3)).join())}};
+
 // ---------- cameras and controls
 const side=()=>focus&&focus[0]<L/2?-1:1;
 const CAMS={side:'cam_side',top:'cam_top',goal:HOOP?'cam_hoop':'cam_goal',ball:'cam_ball'};
@@ -248,7 +287,7 @@ const btns=(el,list)=>{el.innerHTML=list.map(([k,l,on])=>`<button class="btn" da
 btns($('cams'),Object.entries(CAMS).map(([k,l])=>[k,l,false]));$('cams').onclick=e=>{const b=e.target.closest('button');if(b)setCam(b.dataset.k)};
 btns($('tog'),[...(I.pose?[['pose','poses',true]]:[]),['trail','trails',true],...(HOOP?[['arc','arc',true]]:[]),['num','numbers',true],['gap','marking',true]]);
 $('tog').onclick=e=>{const b=e.target.closest('button');if(b){show[b.dataset.k]=!show[b.dataset.k];b.setAttribute('aria-pressed',show[b.dataset.k])}};
-const setPlay=p=>{playing=p;$('play').textContent=T(p?'v3d.pause':'v3d.play')},go=t=>{now=clamp(t,I.t0,I.t1)};
+const setPlay=p=>{playing=p;$('play').textContent=T(p?'v3d.pause':'v3d.play')},go=t=>{now=clamp(t,I.t0,I.t1);want=true};
 $('play').onclick=()=>{if(!playing&&now>=I.t1-.01)go(I.t0);setPlay(!playing)};
 $('seek').min=I.t0;$('seek').max=I.t1;$('seek').disabled=false;$('seek').oninput=e=>{setPlay(false);go(+e.target.value)};
 const step=d=>{setPlay(false);if(F.length)go(F[clamp(idx(F,now)+d,0,F.length-1)].t)};$('back').onclick=()=>step(-1);$('fwd').onclick=()=>step(1);
@@ -257,8 +296,11 @@ addEventListener('keydown',e=>{if(e.target.closest('input,select,button,a'))retu
 $('ticks').innerHTML=EV.slice(0,500).map(e=>`<i style="left:calc(8px + (100% - 16px)*${clamp((e.t-I.t0)/Math.max(I.t1-I.t0,.1),0,1)})"></i>`).join('');
 $('ev').replaceChildren(...EV.slice(0,500).map(e=>{const b=document.createElement('button'),c=document.createElement('b');b.className='btn';c.textContent=clock(e.t).split('.')[0];b.append(c,e.l);b.onclick=()=>{go(e.t-2);setPlay(true)};return b}));
 if(!EV.length)$('ev').textContent=T('v3d.no_events');
-let wide=0;const size=()=>{const w=st.clientWidth,h=st.clientHeight;if(!w||!h)return;R.setSize(w,h,false);C.aspect=w/h;C.updateProjectionMatrix();if(w!==wide){wide=w;setCam(cam)}};new ResizeObserver(size).observe(st);size();
+btns($('vmode'),Object.entries(MODES).map(([k,l])=>[k,l,false]));$('vmode').onclick=e=>{const b=e.target.closest('button');if(b)setMode(b.dataset.k)};
+{const s=+mem('size');if(s>=18&&s<=75)$('vsize').value=s;box.style.setProperty('--w',$('vsize').value+'%');const p=(mem('pos')||'').split(',').map(Number);if(p.length===2&&p.every(v=>v>=0&&v<=1))pos=p;
+  const own=mem('file:'+dir+'|'+file);if(own)setVideo(own,true);else if(I.video)setVideo(I.video.path,I.video.sure);setMode(mem('mode')||(vpath?'pip':'off'),false)}
+const size=()=>{const w=st.clientWidth,h=st.clientHeight;if(!w||!h)return;R.setSize(w,h,false);C.aspect=w/h;C.updateProjectionMatrix();if(w!==wide){wide=w;setCam(cam)}};new ResizeObserver(size).observe(st);new ResizeObserver(place).observe(views);new ResizeObserver(place).observe(box);size();
 const start=parseTime(q.get('at')||'');go(start??I.t0);await load(now);draw(0);setCam(HOOP?'side':'ball');
 let last=performance.now();
-requestAnimationFrame(function loop(n){const dt=Math.min(.1,(n-last)/1000);last=n;need();if(playing&&inside(now)){go(now+dt*+$('speed').value);if(now>=I.t1)setPlay(false)}draw(dt);O.update();R.render(S,C);requestAnimationFrame(loop)});
+requestAnimationFrame(function loop(n){const dt=Math.min(.1,(n-last)/1000);last=n;need();clockVideo(dt);if(playing&&now>=I.t1-.001)setPlay(false);draw(dt);O.update();R.render(S,C);requestAnimationFrame(loop)});
 })();

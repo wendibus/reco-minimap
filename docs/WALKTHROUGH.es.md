@@ -303,6 +303,8 @@ En *Pizarra táctica* detienes un resultado en un *Momento* (p. ej. `12:30`) y a
 
 *Abrir el visor 3D* muestra el resultado elegido como escena 3D, si quieres desde el momento fijado para la pizarra táctica. Por ahora solo está disponible para baloncesto, futsal y fútbol. Gira la vista con el ratón o el dedo; un clic en un evento salta a dos segundos antes.
 
+El **vídeo del partido** puede avanzar sincronizado: *Vídeo pequeño* (se puede mover y cambiar de tamaño), *Lado a lado* o *Uno sobre otro*. Si no es el correcto, elige otro con *Elegir vídeo …*. El navegador debe poder reproducir el formato; lo más seguro es H.264 en MP4.
+
 Las posiciones vienen del resultado, **los movimientos de piernas y brazos son solo ilustrativos**. En baloncesto la altura del balón es una estimación y cada tiro detectado va al aro, también el fallado. En futsal y fútbol el balón está siempre en el suelo; su posición se desvía en los balones altos.
 
 ## Paso 7 · Estadísticas

@@ -1137,6 +1137,8 @@ fn handle(mut s: TcpStream, ui: Arc<Ui>) {
         ("GET", "/viewer3d.js") => respond(&mut s, "200 OK", "application/javascript; charset=utf-8", include_str!("viewer3d.js").as_bytes()),
         ("GET", "/three.min.js") => respond(&mut s, "200 OK", "application/javascript; charset=utf-8", include_bytes!("vendor/three.min.js")),
         ("GET", "/three-orbit.js") => respond(&mut s, "200 OK", "application/javascript; charset=utf-8", include_bytes!("vendor/three-orbit.js")),
+        // the game video beside the 3D scene; the browser jumps in it with byte ranges
+        ("GET" | "HEAD", "/api/viewer3d/video") => super::viewer3d::send_video(&mut s, &qparam(&query, "p").map(|p| pct_decode(&p)).unwrap_or_default(), method == "HEAD", &head),
         ("POST", "/api/viewer3d/info") => match super::viewer3d::info(Path::new(&get_s(&b, "dir")), &get_s(&b, "file")) {
             Ok(v) => jres(&mut s, json!({"ok": true, "info": v})),
             Err(e) => err(&mut s, e),

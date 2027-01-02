@@ -303,6 +303,8 @@ Unter *Taktikboard* hältst du ein Ergebnis an einem *Zeitpunkt* an (z. B. `12:3
 
 *3D-Viewer öffnen* zeigt das gewählte Ergebnis als 3D-Szene, auf Wunsch ab dem Zeitpunkt, der beim Taktikboard eingestellt ist. Es gibt ihn vorerst nur für Basketball, Futsal und Fußball. Mit Maus oder Finger drehst du die Ansicht, ein Klick auf ein Ereignis springt zwei Sekunden davor.
 
+Das **Spielvideo** läuft auf Wunsch synchron mit: *Video klein* (verschieben und Größe ändern möglich), *Nebeneinander* oder *Übereinander*. Ist es das falsche, wählst du mit *Video wählen …* ein anderes. Der Browser muss das Format abspielen können, am sichersten ist H.264 als MP4.
+
 Die Positionen stammen aus dem Ergebnis, **Lauf- und Armbewegungen sind nur Darstellung**. Im Basketball ist die Ballhöhe geschätzt, und jeder erkannte Wurf fliegt zum Ring, auch ein Fehlwurf. Im Futsal und Fußball liegt der Ball immer am Boden; bei hohen Bällen weicht seine Position ab.
 
 ## Schritt 7 · Statistik

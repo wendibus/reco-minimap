@@ -8,7 +8,7 @@ use super::board_io::quick_t;
 use super::calib::CourtCalib;
 use crate::trs;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// Sports the alpha offers. Others need their own goals, surface and a look at their ball states.
@@ -39,6 +39,77 @@ fn pick(v: &Value, keys: &[&str]) -> Value {
 
 fn colour(v: &Value) -> Option<&str> {
     v.as_str().filter(|c| c.len() == 7 && c.starts_with('#') && c[1..].bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The video a result was made from: recorded in the detections file beside it, otherwise the
+/// project's current video (`sure` = false, the project may have moved on to another game).
+fn source_video(dir: &Path, file: &str, project: &Value) -> Value {
+    let stem = file.strip_suffix(".jsonl").unwrap_or(file);
+    let head = std::fs::File::open(dir.join(format!("{stem}.dets.jsonl"))).ok().and_then(|f| {
+        let mut l = String::new();
+        BufReader::new(f).take(1 << 20).read_line(&mut l).ok()?;
+        serde_json::from_str::<Value>(&l).ok()
+    });
+    let known = head.as_ref().filter(|h| h["reco_minimap_dets"].is_number()).and_then(|h| h["video"].as_str());
+    let hit = |p: &str, sure: bool| {
+        let p = dir.join(p); // an absolute path stays as it is
+        (is_video(&p) && p.is_file()).then(|| json!({"path": p.to_string_lossy(), "sure": sure}))
+    };
+    known.and_then(|p| hit(p, true)).or_else(|| project["video"].as_str().filter(|p| !p.is_empty()).and_then(|p| hit(p, false))).unwrap_or(Value::Null)
+}
+
+fn video_type(p: &Path) -> Option<&'static str> {
+    Some(match p.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "ts" | "mts" | "m2ts" => "video/mp2t",
+        "avi" => "video/x-msvideo",
+        _ => return None,
+    })
+}
+
+fn is_video(p: &Path) -> bool {
+    video_type(p).is_some()
+}
+
+/// First and last byte of a `Range` header; `Ok(None)` = send everything, `Err` = not satisfiable.
+fn byte_range(header: Option<&str>, len: u64) -> Result<Option<(u64, u64)>, ()> {
+    let Some(spec) = header.and_then(|h| h.trim().strip_prefix("bytes=")).filter(|s| !s.contains(',')) else { return Ok(None) };
+    let Some((a, b)) = spec.split_once('-') else { return Ok(None) };
+    let (a, b) = (a.trim(), b.trim());
+    let n = |s: &str| s.parse::<u64>().map_err(|_| ());
+    let (from, to) = if a.is_empty() { (len.saturating_sub(n(b)?), len.saturating_sub(1)) } else { (n(a)?, if b.is_empty() { len.saturating_sub(1) } else { n(b)?.min(len.saturating_sub(1)) }) };
+    if from >= len || from > to { Err(()) } else { Ok(Some((from, to))) }
+}
+
+/// Sends a video file, or the part of it the browser asks for. Only video files, and only to pages
+/// of this program: other web pages must not be able to embed them.
+pub fn send_video(s: &mut (impl Read + Write), path: &str, head_only: bool, head: &str) {
+    let p = Path::new(path);
+    let header = |n: &str| super::ui::header(head, n);
+    let foreign = header("sec-fetch-site").is_some_and(|v| v != "same-origin" && v != "none");
+    let plain = |s: &mut dyn Write, code: &str, extra: &str| {
+        let _ = s.write_all(format!("HTTP/1.1 {code}\r\nContent-Length: 0\r\n{extra}Connection: close\r\n\r\n").as_bytes());
+    };
+    if foreign {
+        return plain(s, "403 Forbidden", "");
+    }
+    let (Some(kind), Ok(mut f)) = (video_type(p), std::fs::File::open(p)) else { return plain(s, "404 Not Found", "") };
+    let Some(len) = f.metadata().ok().filter(|m| m.is_file()).map(|m| m.len()) else { return plain(s, "404 Not Found", "") };
+    let Ok(range) = byte_range(header("range"), len) else { return plain(s, "416 Range Not Satisfiable", &format!("Content-Range: bytes */{len}\r\n")) };
+    let (from, count) = range.map_or((0, len), |(a, b)| (a, b - a + 1));
+    let (code, extra) = match range {
+        Some((a, b)) => ("206 Partial Content", format!("Content-Range: bytes {a}-{b}/{len}\r\n")),
+        None => ("200 OK", String::new()),
+    };
+    let h = format!("HTTP/1.1 {code}\r\nContent-Type: {kind}\r\nContent-Length: {count}\r\n{extra}Accept-Ranges: bytes\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: same-origin\r\nConnection: close\r\n\r\n");
+    if s.write_all(h.as_bytes()).is_err() || head_only || f.seek(SeekFrom::Start(from)).is_err() {
+        return;
+    }
+    // the browser closes the connection as soon as it has enough or jumps elsewhere
+    let _ = std::io::copy(&mut f.take(count), s);
 }
 
 /// Field, goals, colours, time span and events of a result.
@@ -83,7 +154,7 @@ pub fn info(dir: &Path, file: &str) -> Result<Value, String> {
         "colors": {"home": c("draw_home", "home", "#ffffff"), "away": c("draw_away", "away", "#2f6bff"), "ref": colour(&project["colors"]["ref_color"]).unwrap_or("#000000"),
                    "home_gk": colour(&teams["home_gk"]), "away_gk": colour(&teams["away_gk"])},
         "names": {"home": project["live"]["home_name"].as_str().map(str::trim).unwrap_or(""), "away": project["live"]["away_name"].as_str().map(str::trim).unwrap_or("")},
-        "frames": n, "t0": t0, "t1": t1, "pose": pose, "events": events,
+        "frames": n, "t0": t0, "t1": t1, "pose": pose, "events": events, "video": source_video(dir, file, &project),
     }))
 }
 
@@ -147,6 +218,54 @@ mod tests {
         assert_eq!((rows.len(), rows[0]["t"].as_f64()), (181, Some(20.0)));
         assert!(rows[0]["players"][0].get("identity").is_none() && rows[0]["players"][0]["x"] == 3.0);
         assert!(frames(&dir, "court.json", 0.0, 1.0).is_err(), "only result files are read");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_video_of_the_run_comes_before_the_projects() {
+        let dir = project("video", "futsal", [40.0, 20.0]);
+        let p = |n: &str| dir.join(n).to_string_lossy().to_string();
+        for n in ["a.mp4", "b.mp4"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        assert!(info(&dir, "out/a.jsonl").unwrap()["video"].is_null());
+        std::fs::write(dir.join("project.json"), json!({"video": p("b.mp4")}).to_string()).unwrap();
+        assert_eq!(info(&dir, "out/a.jsonl").unwrap()["video"], json!({"path": p("b.mp4"), "sure": false}));
+        std::fs::write(dir.join("out/a.dets.jsonl"), json!({"reco_minimap_dets": 1, "video": p("a.mp4")}).to_string() + "\n").unwrap();
+        assert_eq!(info(&dir, "out/a.jsonl").unwrap()["video"], json!({"path": p("a.mp4"), "sure": true}));
+        std::fs::remove_file(dir.join("a.mp4")).unwrap();
+        assert_eq!(info(&dir, "out/a.jsonl").unwrap()["video"]["sure"], false, "moved away: fall back to the project");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn byte_ranges() {
+        assert_eq!(byte_range(None, 100), Ok(None));
+        assert_eq!(byte_range(Some("bytes=0-1"), 100), Ok(Some((0, 1))));
+        assert_eq!(byte_range(Some("bytes=90-"), 100), Ok(Some((90, 99))));
+        assert_eq!(byte_range(Some("bytes=90-500"), 100), Ok(Some((90, 99))));
+        assert_eq!(byte_range(Some("bytes=-10"), 100), Ok(Some((90, 99))));
+        for bad in ["bytes=100-", "bytes=5-2", "bytes=x-"] {
+            assert_eq!(byte_range(Some(bad), 100), Err(()), "{bad}");
+        }
+        assert_eq!(byte_range(Some("bytes=0-"), 0), Err(()));
+    }
+
+    #[test]
+    fn only_videos_and_only_for_own_pages() {
+        let dir = project("send", "futsal", [40.0, 20.0]);
+        let video = dir.join("a b.mp4").to_string_lossy().to_string();
+        std::fs::write(&video, b"0123456789").unwrap();
+        let get = |path: &str, extra: &str| {
+            let mut c = std::io::Cursor::new(Vec::new());
+            send_video(&mut c, path, false, &format!("GET / HTTP/1.1\r\n{extra}\r\n"));
+            String::from_utf8(c.into_inner()).unwrap()
+        };
+        let part = get(&video, "Range: bytes=2-4\r\n");
+        assert!(part.starts_with("HTTP/1.1 206") && part.contains("Content-Range: bytes 2-4/10") && part.ends_with("\r\n\r\n234"), "{part}");
+        assert!(get(&video, "").ends_with("0123456789"));
+        assert!(get(&video, "Sec-Fetch-Site: cross-site\r\n").starts_with("HTTP/1.1 403"));
+        assert!(get(&dir.join("court.json").to_string_lossy(), "").starts_with("HTTP/1.1 404"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -1,4 +1,26 @@
 {
+  "0.29.0": {
+    "de": [
+      "3D-Viewer (Alpha): Das Spielvideo läuft jetzt synchron mit – klein im Bild, gleich groß nebeneinander oder gleich groß übereinander. Das kleine Video lässt sich verschieben und in der Größe ändern.",
+      "Beim Abspielen gibt das Video den Takt vor. Zeitlupe, Einzelbild, Sprünge und Ereignisse gelten für beide.",
+      "Das Video kommt aus dem Lauf oder dem Projekt, über „Video wählen …“ geht auch ein anderes. Abspielen lässt sich, was der Browser kann, am sichersten H.264 als MP4."
+    ],
+    "en": [
+      "3D viewer (alpha): the game video now runs along in sync – small in the picture, side by side or one above the other at equal size. The small video can be moved and resized.",
+      "While playing, the video sets the pace. Slow motion, single frames, jumps and events apply to both.",
+      "The video comes from the run or the project; “Choose video …” takes another one. What the browser can play works, H.264 as MP4 is the safest."
+    ],
+    "fr": [
+      "Visualiseur 3D (alpha) : la vidéo du match défile maintenant en synchronisation – petite dans l'image, côte à côte ou l'une sous l'autre à taille égale. La petite vidéo se déplace et se redimensionne.",
+      "Pendant la lecture, c'est la vidéo qui donne le rythme. Ralenti, image par image, sauts et événements valent pour les deux.",
+      "La vidéo vient du traitement ou du projet ; « Choisir la vidéo … » permet d'en prendre une autre. Le navigateur doit pouvoir la lire, le plus sûr est H.264 en MP4."
+    ],
+    "es": [
+      "Visor 3D (alfa): el vídeo del partido avanza ahora sincronizado: pequeño dentro de la imagen, lado a lado o uno sobre otro con el mismo tamaño. El vídeo pequeño se puede mover y cambiar de tamaño.",
+      "Al reproducir, el vídeo marca el ritmo. La cámara lenta, el paso a paso, los saltos y los eventos valen para ambos.",
+      "El vídeo procede del análisis o del proyecto; con «Elegir vídeo …» puedes usar otro. Funciona lo que el navegador pueda reproducir; lo más seguro es H.264 en MP4."
+    ]
+  },
   "0.28.0": {
     "de": [
       "3D-Viewer (Alpha): Unter 6 · Auswertung öffnest du ein fertiges Ergebnis als 3D-Szene – mit vier Kameras, Zeitlupe, Laufwegen, Ereignissen und Abständen. Zum Start für Basketball, Futsal und Fußball.",

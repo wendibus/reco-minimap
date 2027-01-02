@@ -303,6 +303,8 @@ Sous *Tableau tactique*, vous arrêtez un résultat à un *Instant* (p. ex. `12:
 
 *Ouvrir le visualiseur 3D* affiche le résultat choisi en scène 3D, au besoin à partir du moment réglé pour le tableau tactique. Pour l'instant, il existe seulement pour le basket, le futsal et le football. Tournez la vue à la souris ou au doigt ; un clic sur un événement va deux secondes avant.
 
+La **vidéo du match** peut défiler en synchronisation : *Petite vidéo* (à déplacer et redimensionner), *Côte à côte* ou *L'une sous l'autre*. Si ce n'est pas la bonne, prenez-en une autre avec *Choisir la vidéo …*. Le navigateur doit pouvoir lire le format, le plus sûr est H.264 en MP4.
+
 Les positions viennent du résultat, **les mouvements des jambes et des bras sont une simple illustration**. Au basket, la hauteur du ballon est estimée et chaque tir détecté va vers l'arceau, même raté. Au futsal et au football, le ballon est toujours au sol ; sa position est décalée pour les ballons hauts.
 
 ## Étape 7 · Statistiques
